@@ -119,6 +119,7 @@ conf.max_sessions = 20;        // Override default
 conf.session_timeout = 60;     // 60s idle timeout
 conf.allowed_origins = {"http://localhost:3000"};  // exact Origin allowlist
 conf.max_request_body_size = 1024 * 1024;
+conf.max_json_depth = 64;      // refuse deeper nesting before parsing (0 = no limit)
 conf.max_queued_tasks = 1024;
 conf.max_queued_http_requests = 128;
 

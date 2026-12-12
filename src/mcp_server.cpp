@@ -527,6 +527,7 @@ server::server(const server::configuration& conf)
     , expose_error_details_(conf.expose_error_details)
     , auth_resource_metadata_url_(conf.auth_resource_metadata_url)
     , max_request_body_size_(conf.max_request_body_size)
+    , max_json_depth_(conf.max_json_depth)
     , max_queued_http_requests_(conf.max_queued_http_requests)
     , http_thread_pool_size_(conf.http_thread_pool_size > 0 ? conf.http_thread_pool_size : 64)
 {
@@ -1183,6 +1184,10 @@ void server::register_tool(const tool& tool, tool_handler handler) {
             }
 
             if (tool_args.is_string()) {
+                const auto too_deep = nesting_error(tool_args.get_ref<const std::string&>());
+                if (!too_deep.empty()) {
+                    return tool_error("Invalid JSON arguments: " + too_deep);
+                }
                 try {
                     tool_args = json::parse(tool_args.get<std::string>());
                 } catch (const json::exception& e) {
@@ -1290,6 +1295,11 @@ std::vector<tool> server::get_tools() const {
     }
     
     return tools;
+}
+
+std::string server::nesting_error(const std::string& text) const {
+    if (max_json_depth_ == 0 || !json_nesting_exceeds(text, max_json_depth_)) return {};
+    return "JSON nested deeper than " + std::to_string(max_json_depth_) + " levels";
 }
 
 void server::set_auth_handler(auth_handler handler) {
@@ -1507,6 +1517,12 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     }
     
     // Parse request
+    const auto too_deep = nesting_error(req.body);
+    if (!too_deep.empty()) {
+        res.status = 400;
+        res.set_content(json{{"error", too_deep}}.dump(), "application/json");
+        return;
+    }
     json req_json;
     try {
         req_json = json::parse(req.body);
@@ -1797,7 +1813,16 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         res.set_header("MCP-Protocol-Version", ver);
     }
 
-    // Parse JSON body
+    // Parse JSON body. Refuse deep nesting first: parse, copy and dump would
+    // recurse once per level.
+    const auto too_deep = nesting_error(req.body);
+    if (!too_deep.empty()) {
+        res.status = 400;
+        res.set_content(
+            response::create_error(nullptr, error_code::parse_error, too_deep).to_json().dump(),
+            "application/json");
+        return;
+    }
     json body;
     try {
         body = json::parse(req.body);
