@@ -29,9 +29,9 @@ static int next_port() {
 
 // POST a JSON-RPC request to the Streamable HTTP endpoint and return the
 // parsed JSON response body.
-static json mcp_post(httplib::Client& cli, const std::string& path,
-                     const json& body, const std::string& session_id = "",
-                     const httplib::Headers& extra_headers = {}) {
+static json mcp_post_text(httplib::Client& cli, const std::string& path,
+                          const std::string& body, const std::string& session_id = "",
+                          const httplib::Headers& extra_headers = {}) {
     httplib::Headers headers;
     headers.emplace("Content-Type", "application/json");
     headers.emplace("Accept", "application/json, text/event-stream");
@@ -41,7 +41,7 @@ static json mcp_post(httplib::Client& cli, const std::string& path,
     for (const auto& header : extra_headers) {
         headers.emplace(header.first, header.second);
     }
-    auto res = cli.Post(path, headers, body.dump(), "application/json");
+    auto res = cli.Post(path, headers, body, "application/json");
     if (!res) return json{{"_http_error", true}};
     json out;
     out["_status"] = res->status;
@@ -57,6 +57,17 @@ static json mcp_post(httplib::Client& cli, const std::string& path,
         out["_session_id"] = res->get_header_value("Mcp-Session-Id");
     }
     return out;
+}
+
+static json mcp_post(httplib::Client& cli, const std::string& path,
+                     const json& body, const std::string& session_id = "",
+                     const httplib::Headers& extra_headers = {}) {
+    return mcp_post_text(cli, path, body.dump(), session_id, extra_headers);
+}
+
+// An array nested `depth` levels deep, as JSON text.
+static std::string nested_array(size_t depth) {
+    return std::string(depth, '[') + std::string(depth, ']');
 }
 
 // Initialize via Streamable HTTP and return {session_id, response_json}
@@ -1052,6 +1063,82 @@ TEST_F(ServerTest, ToolCall) {
 // Spec 2025-11-25 (SEP-1303): tools/call validation errors are returned as
 // CallToolResult with isError:true, not as JSON-RPC -32602 protocol errors,
 // so the model can self-correct on the next attempt.
+
+// A request nested a few thousand levels deep is only a few KB, but nlohmann's
+// copy and dump recurse once per level and end a worker thread's stack (a
+// release build at about 3,000 levels, ASan at about 100). The server refuses
+// it before parsing, with or without a session.
+
+TEST(JsonNesting, CountsObjectsAndArraysButNotBracketsInStrings) {
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":[1,{"b":2}]})", 3));
+    EXPECT_TRUE(json_nesting_exceeds(R"({"a":[1,{"b":[2]}]})", 3));
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":"[[[[{{{{"})", 1));
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":"\"[[[[\\"})", 1));
+    EXPECT_TRUE(json_nesting_exceeds(R"({"a":"\\",[[]]})", 2));
+    EXPECT_FALSE(json_nesting_exceeds(nested_array(64), 64));
+    EXPECT_TRUE(json_nesting_exceeds(nested_array(65), 64));
+    EXPECT_FALSE(json_nesting_exceeds("]]]]{}", 1));
+}
+
+TEST_F(ServerTest, DeeplyNestedInitializeIsRefusedAndTheServerStaysUp) {
+    const std::string body =
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":")" +
+        std::string(LATEST_MCP_VERSION) +
+        R"(","capabilities":{},"clientInfo":{"name":"deep","version":"1"},"x":)" +
+        nested_array(3000) + "}}";
+    auto res = mcp_post_text(*cli_, "/mcp", body);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(res["_status"], 400);
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::parse_error));
+    auto [sid, init] = mcp_initialize(*cli_);
+    EXPECT_FALSE(sid.empty()) << "the server answers the next request";
+}
+
+TEST_F(ServerTest, DeeplyNestedToolArgumentsAreRefused) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::string body =
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":)" +
+        nested_array(3000) + "}}}";
+    auto res = mcp_post_text(*cli_, "/mcp", body, sid);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(res["_status"], 400);
+    json ping = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "ping"}};
+    EXPECT_EQ(mcp_post(*cli_, "/mcp", ping, sid)["_status"], 200);
+}
+
+TEST_F(ServerTest, DeeplyNestedArgumentsInAStringAreAToolError) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"},
+                {"params", {{"name", "echo"},
+                            {"arguments", R"({"text":)" + nested_array(3000) + "}"}}}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    ASSERT_EQ(res["_status"], 200);
+    EXPECT_EQ(res["_body"]["result"]["isError"], true);
+    const std::string text = res["_body"]["result"]["content"][0]["text"];
+    EXPECT_NE(text.find("nested deeper than 64 levels"), std::string::npos) << text;
+}
+
+TEST_F(ServerTest, DeeplyNestedLegacyMessageIsRefused) {
+    auto res = cli_->Post("/message?session_id=missing",
+                          R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":)" +
+                              nested_array(3000) + "}}",
+                          "application/json");
+    ASSERT_TRUE(res) << "the server ended";
+    EXPECT_EQ(res->status, 400);
+    EXPECT_NE(res->body.find("nested deeper than"), std::string::npos) << res->body;
+}
+
+TEST_F(ServerTest, NestingWithinTheLimitIsAccepted) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"},
+                {"params", {{"name", "echo"},
+                            {"arguments", {{"text", "hello"}}},
+                            {"_meta", json::parse(nested_array(50))}}}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    ASSERT_EQ(res["_status"], 200);
+    EXPECT_EQ(res["_body"]["result"]["content"][0]["text"], "hello");
+}
 
 TEST_F(ServerTest, ToolCallUnknownReturnsToolError) {
     auto [sid, _] = mcp_initialize(*cli_);

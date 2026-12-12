@@ -45,6 +45,36 @@ inline bool is_supported_version(const std::string& version) {
     return std::find(v.begin(), v.end(), version) != v.end();
 }
 
+// True when JSON text nests objects and arrays deeper than `limit` levels.
+// It scans the bytes once and parses nothing, so a server can refuse such text
+// before json::parse: nlohmann's copy and dump recurse once per level, and a
+// few KB nested a few thousand deep end a worker thread's stack. Brackets
+// inside strings do not count; malformed text is left for the parser to
+// refuse.
+inline bool json_nesting_exceeds(const std::string& text, size_t limit) {
+    size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char c : text) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > limit) return true;
+        } else if ((c == ']' || c == '}') && depth > 0) {
+            --depth;
+        }
+    }
+    return false;
+}
+
 // Backward-compat alias. Prefer LATEST_MCP_VERSION in new code.
 constexpr const char* MCP_VERSION = LATEST_MCP_VERSION;
 

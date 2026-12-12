@@ -424,6 +424,15 @@ public:
         /** Maximum HTTP request body size in bytes (0 = cpp-httplib compiled default) */
         size_t max_request_body_size{ 1024 * 1024 };
 
+        /**
+         * Deepest nesting of objects and arrays a request may have (0 = no
+         * limit). A deeper body is refused before it is parsed: nlohmann's
+         * copy and dump recurse once per level, and a few KB nested a few
+         * thousand deep end a worker thread's stack. The same limit applies
+         * to tool arguments sent as a JSON string.
+         */
+        size_t max_json_depth{ 64 };
+
         /** Maximum concurrent sessions (0 = unlimited) */
         unsigned int max_sessions{ MCP_MAX_SESSIONS };
 
@@ -830,6 +839,10 @@ private:
 
     // Request/body and queue limits
     size_t max_request_body_size_ = 1024 * 1024;
+    size_t max_json_depth_ = 64;
+
+    // The refusal for text nested deeper than max_json_depth_, or empty.
+    std::string nesting_error(const std::string& text) const;
     size_t max_queued_http_requests_ = 128;
 
     // Number of httplib worker threads (set on http_server_->new_task_queue
