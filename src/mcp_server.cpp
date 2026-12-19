@@ -1548,8 +1548,8 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
                 return;
             }
             LOG_ERROR("Session not found: ", session_id);
-            res.status = 404;
-            res.set_content("{\"error\":\"Session not found\"}", "application/json");
+            set_jsonrpc_error(res, 404, request_id_or_null(req_json),
+                              error_code::invalid_request, "Session not found");
             return;
         }
         dispatcher = disp_it->second;
@@ -1861,9 +1861,9 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     if (is_initialize && !session_id.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (session_dispatchers_.find(session_id) != session_dispatchers_.end()) {
-            res.status = 400;
-            res.set_content("{\"error\":\"Session already initialized. Delete and re-create.\"}",
-                            "application/json");
+            set_jsonrpc_error(res, 400, request_id_or_null(body),
+                              error_code::invalid_request,
+                              "Session already initialized. Delete and re-create.");
             return;
         }
     }
@@ -1871,8 +1871,8 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     // Validate session for non-initialize requests
     if (!is_initialize) {
         if (session_id.empty()) {
-            res.status = 400;
-            res.set_content("{\"error\":\"Missing Mcp-Session-Id header\"}", "application/json");
+            set_jsonrpc_error(res, 400, request_id_or_null(body),
+                              error_code::invalid_request, "Missing Mcp-Session-Id header");
             return;
         }
         std::shared_ptr<event_dispatcher> dispatcher;
@@ -1881,8 +1881,8 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
             auto dispatcher_it = session_dispatchers_.find(session_id);
             if (dispatcher_it == session_dispatchers_.end()) {
                 // Session expired or invalid — client must re-initialize
-                res.status = 404;
-                res.set_content("{\"error\":\"Session not found\"}", "application/json");
+                set_jsonrpc_error(res, 404, request_id_or_null(body),
+                                  error_code::invalid_request, "Session not found");
                 return;
             }
             dispatcher = dispatcher_it->second;
@@ -2007,8 +2007,8 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         res.set_header("MCP-Protocol-Version", ver);
     }
     if (session_id.empty()) {
-        res.status = 400;
-        res.set_content("{\"error\":\"Missing Mcp-Session-Id header\"}", "application/json");
+        set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request,
+                          "Missing Mcp-Session-Id header");
         return;
     }
 
@@ -2018,16 +2018,16 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = session_dispatchers_.find(session_id);
         if (it == session_dispatchers_.end()) {
-            res.status = 404;
-            res.set_content("{\"error\":\"Session not found\"}", "application/json");
+            set_jsonrpc_error(res, 404, nullptr, error_code::invalid_request,
+                              "Session not found");
             return;
         }
         dispatcher = it->second;
     }
 
     if (!is_session_initialized(session_id)) {
-        res.status = 400;
-        res.set_content("{\"error\":\"Session not initialized\"}", "application/json");
+        set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request,
+                          "Session not initialized");
         return;
     }
 
@@ -2103,14 +2103,16 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
         res.set_header("MCP-Protocol-Version", ver);
     }
     if (session_id.empty()) {
-        res.status = 400;
+        set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request,
+                          "Missing Mcp-Session-Id header");
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
-            res.status = 404;
+            set_jsonrpc_error(res, 404, nullptr, error_code::invalid_request,
+                              "Session not found");
             return;
         }
     }

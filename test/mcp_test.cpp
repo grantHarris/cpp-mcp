@@ -397,12 +397,19 @@ TEST_F(ServerTest, RejectMissingSessionId) {
     json req = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}};
     auto res = mcp_post(*cli_, "/mcp", req);
     EXPECT_EQ(res["_status"], 400);
+    // Session errors come back as JSON-RPC error bodies.
+    EXPECT_EQ(res["_body"]["jsonrpc"], "2.0");
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(res["_body"]["id"], 1);
 }
 
 TEST_F(ServerTest, RejectInvalidSessionId) {
     json req = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}};
     auto res = mcp_post(*cli_, "/mcp", req, "nonexistent-session");
     EXPECT_EQ(res["_status"], 404);
+    EXPECT_EQ(res["_body"]["jsonrpc"], "2.0");
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(res["_body"]["id"], 1);
 }
 
 TEST_F(ServerTest, RejectReInitialize) {
@@ -418,6 +425,9 @@ TEST_F(ServerTest, RejectReInitialize) {
     };
     auto res = mcp_post(*cli_, "/mcp", init_req, sid);
     EXPECT_EQ(res["_status"], 400);
+    EXPECT_EQ(res["_body"]["jsonrpc"], "2.0");
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(res["_body"]["id"], 99);
 }
 
 // MCP requires request ids to be strings or integers, and a notification has
@@ -444,6 +454,84 @@ TEST_F(ServerTest, RejectNullRequestId) {
     auto res2 = mcp_post(*cli_, "/mcp", notif, sid);
     EXPECT_EQ(res2["_status"], 202);
     EXPECT_EQ(0, calls.load());
+}
+
+TEST_F(ServerTest, RejectGetMissingSessionId) {
+    auto res = cli_->Get("/mcp", {{"Accept", "text/event-stream"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 400);
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(body["id"].is_null());
+}
+
+TEST_F(ServerTest, RejectGetInvalidSessionId) {
+    auto res = cli_->Get("/mcp", {{"Mcp-Session-Id", "nonexistent-session"},
+                                  {"Accept", "text/event-stream"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 404);
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(body["id"].is_null());
+}
+
+TEST_F(ServerTest, RejectGetUninitializedSession) {
+    json init_req = {
+        {"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+        {"params", {
+            {"protocolVersion", MCP_VERSION},
+            {"clientInfo", {{"name", "TestClient"}, {"version", "1.0.0"}}},
+            {"capabilities", json::object()}
+        }}
+    };
+    auto init = cli_->Post("/mcp", init_req.dump(), "application/json");
+    ASSERT_TRUE(init);
+    auto sid = init->get_header_value("Mcp-Session-Id");
+    ASSERT_FALSE(sid.empty());
+    // No notifications/initialized: the session exists but is not initialized.
+    auto res = cli_->Get("/mcp", {{"Mcp-Session-Id", sid},
+                                  {"Accept", "text/event-stream"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 400);
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(body["id"].is_null());
+}
+
+TEST_F(ServerTest, RejectDeleteMissingSessionId) {
+    auto res = cli_->Delete("/mcp");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 400);
+    ASSERT_FALSE(res->body.empty()) << "session errors need a JSON-RPC body";
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(body["id"].is_null());
+}
+
+TEST_F(ServerTest, RejectDeleteInvalidSessionId) {
+    auto res = cli_->Delete("/mcp", {{"Mcp-Session-Id", "nonexistent-session"}});
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 404);
+    ASSERT_FALSE(res->body.empty()) << "session errors need a JSON-RPC body";
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(body["id"].is_null());
+}
+
+TEST_F(ServerTest, RejectLegacyUnknownSession) {
+    json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/list"}};
+    auto res = cli_->Post("/message?session_id=nonexistent", req.dump(), "application/json");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 404);
+    auto body = json::parse(res->body);
+    EXPECT_EQ(body["jsonrpc"], "2.0");
+    EXPECT_EQ(body["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_EQ(body["id"], 5);
 }
 
 TEST_F(ServerTest, DeleteSession) {
