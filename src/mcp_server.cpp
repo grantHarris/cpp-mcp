@@ -2232,6 +2232,16 @@ json server::process_request(const request& req,
             const std::string rid = req.id.dump();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                // Two requests sharing an id would overwrite one in-flight
+                // slot, and whichever finished first would erase the other's
+                // cancellation state, so the duplicate is refused instead.
+                if (in_flight_requests_[session_id].count(rid) != 0) {
+                    return response::create_error(
+                        req.id,
+                        error_code::invalid_request,
+                        "Duplicate request id"
+                    ).to_json();
+                }
                 in_flight_requests_[session_id][rid] = false;
             }
             struct in_flight_guard {

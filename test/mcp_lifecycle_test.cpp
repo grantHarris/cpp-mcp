@@ -625,6 +625,78 @@ TEST_F(LifecycleTest, CancelMarksOnlyRunningRequests) {
     EXPECT_FALSE(srv->is_cancelled(7, sid)); // Finished requests are forgotten.
 }
 
+// Two requests sharing an id in one session would fight over a single
+// in-flight slot, and whichever finished first would erase the other's
+// cancellation state. The duplicate is refused at once, the running request
+// keeps its slot, and the id frees again once it finished. The same id in
+// two different sessions stays allowed.
+TEST_F(LifecycleTest, DuplicateInFlightRequestIdIsRejected) {
+    const auto sid = initialized_session();
+    ASSERT_FALSE(sid.empty());
+    struct shared_state {
+        std::promise<void> entered, release;
+        std::atomic<int> probe_calls{0};
+    };
+    auto state = std::make_shared<shared_state>();
+    auto entered = state->entered.get_future();
+    auto release = state->release.get_future().share();
+    srv->register_method("review/hold", [state, release](const json &, const std::string &) {
+        state->entered.set_value();
+        release.wait();
+        return json::object();
+    });
+    srv->register_method("review/probe", [state](const json &, const std::string &) {
+        ++state->probe_calls;
+        return json::object();
+    });
+
+    auto call = post_async("/mcp", sid, rpc_request("review/hold", json::object(), 7));
+    ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+
+    // Same id while the first request runs: refused, handler never called.
+    auto dup = cli->Post("/mcp", {{"Mcp-Session-Id", sid}},
+                         rpc_request("review/probe", json::object(), 7).dump(),
+                         "application/json");
+    ASSERT_TRUE(dup);
+    EXPECT_EQ(200, dup->status);
+    auto dup_body = json::parse(dup->body);
+    EXPECT_EQ(-32600, dup_body["error"]["code"]);
+    EXPECT_EQ(7, dup_body["id"]);
+    EXPECT_EQ(0, state->probe_calls.load());
+
+    // Cancelling the running request still works.
+    auto cancel = cli->Post("/mcp", {{"Mcp-Session-Id", sid}},
+                            rpc_request("notifications/cancelled", {{"requestId", 7}}, nullptr)
+                                .dump(),
+                            "application/json");
+    ASSERT_TRUE(cancel);
+    EXPECT_EQ(202, cancel->status);
+    EXPECT_TRUE(srv->is_cancelled(7, sid));
+
+    // The same id in another session is unaffected.
+    const auto other = initialized_session();
+    ASSERT_FALSE(other.empty());
+    auto other_call = cli->Post("/mcp", {{"Mcp-Session-Id", other}},
+                                rpc_request("review/probe", json::object(), 7).dump(),
+                                "application/json");
+    ASSERT_TRUE(other_call);
+    EXPECT_EQ(200, other_call->status);
+    EXPECT_TRUE(json::parse(other_call->body).contains("result"));
+    EXPECT_EQ(1, state->probe_calls.load());
+
+    state->release.set_value();
+    ASSERT_EQ(std::future_status::ready, call.wait_for(std::chrono::seconds(3)));
+
+    // The id is free again once the first request finished.
+    auto reuse = cli->Post("/mcp", {{"Mcp-Session-Id", sid}},
+                           rpc_request("review/probe", json::object(), 7).dump(),
+                           "application/json");
+    ASSERT_TRUE(reuse);
+    EXPECT_EQ(200, reuse->status);
+    EXPECT_TRUE(json::parse(reuse->body).contains("result"));
+    EXPECT_EQ(2, state->probe_calls.load());
+}
+
 // A logging/setLevel that lands after its session closed must not recreate
 // per-session state that nothing will ever remove.
 TEST_F(LifecycleTest, SetLevelForClosedSessionLeavesNoState) {
