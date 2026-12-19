@@ -712,6 +712,39 @@ TEST_F(LifecycleTest, InvalidUtf8InResultIsReplacedNotDropped) {
     EXPECT_TRUE(sse.wait_for("\"id\":6"));
 }
 
+// The legacy message endpoint applies the same rule as Streamable HTTP: an
+// explicit null id is an invalid request, not a notification.
+TEST_F(LifecycleTest, LegacyMessageRejectsNullId) {
+    legacy_stream sse(conf.host, conf.port);
+    const auto endpoint = sse.endpoint();
+    ASSERT_FALSE(endpoint.empty());
+    std::atomic<int> calls{0};
+    srv->register_method("review/probe", [&calls](const json &, const std::string &) {
+        ++calls;
+        return json::object();
+    });
+    const auto post = [&](const json &body) {
+        auto r = cli->Post(endpoint, body.dump(), "application/json");
+        return r;
+    };
+    ASSERT_EQ(202, post(initialize_request())->status);
+    ASSERT_TRUE(sse.wait_for("\"id\":1"));
+    ASSERT_EQ(202, post(rpc_request("notifications/initialized", json::object(), nullptr))->status);
+
+    json null_id = {{"jsonrpc", "2.0"}, {"id", nullptr}, {"method", "review/probe"}};
+    auto res = post(null_id);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(400, res->status);
+    auto body = json::parse(res->body);
+    EXPECT_EQ("2.0", body["jsonrpc"]);
+    EXPECT_EQ(-32600, body["error"]["code"]);
+    EXPECT_TRUE(body["id"].is_null());
+    EXPECT_EQ(0, calls.load());
+
+    // A message without an id member is still a notification.
+    ASSERT_EQ(202, post(rpc_request("notifications/probe", json::object(), nullptr))->status);
+}
+
 // Destroying a server after stop() must not run the whole shutdown again.
 TEST_F(LifecycleTest, StopAfterCompletedShutdownDoesNothing) {
     testing::internal::CaptureStderr();

@@ -420,6 +420,32 @@ TEST_F(ServerTest, RejectReInitialize) {
     EXPECT_EQ(res["_status"], 400);
 }
 
+// MCP requires request ids to be strings or integers, and a notification has
+// no id member at all; an explicit null id is an invalid request.
+TEST_F(ServerTest, RejectNullRequestId) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    ASSERT_FALSE(sid.empty());
+    std::atomic<int> calls{0};
+    srv_->register_method("review/probe", [&calls](const json &, const std::string &) -> json {
+        ++calls;
+        return json::object();
+    });
+    json req = {{"jsonrpc", "2.0"}, {"id", nullptr}, {"method", "review/probe"}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    EXPECT_EQ(res["_status"], 400);
+    EXPECT_EQ(res["_body"]["jsonrpc"], "2.0");
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::invalid_request));
+    EXPECT_TRUE(res["_body"].contains("id"));
+    EXPECT_TRUE(res["_body"]["id"].is_null());
+    EXPECT_EQ(0, calls.load());
+
+    // A message without an id member is still a notification.
+    json notif = {{"jsonrpc", "2.0"}, {"method", "review/probe"}};
+    auto res2 = mcp_post(*cli_, "/mcp", notif, sid);
+    EXPECT_EQ(res2["_status"], 202);
+    EXPECT_EQ(0, calls.load());
+}
+
 TEST_F(ServerTest, DeleteSession) {
     auto [sid, _] = mcp_initialize(*cli_);
     ASSERT_FALSE(sid.empty());
