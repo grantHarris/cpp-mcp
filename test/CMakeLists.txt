@@ -23,6 +23,7 @@ FetchContent_MakeAvailable(googletest)
 set(TEST_SOURCES
     mcp_test.cpp
     mcp_lifecycle_test.cpp
+    mcp_thread_pool_test.cpp
 )
 
 # Create test executable

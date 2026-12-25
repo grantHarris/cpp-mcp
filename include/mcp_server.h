@@ -400,13 +400,15 @@ public:
         /** Streamable HTTP endpoint path (2025-03-26 transport) */
         std::string mcp_endpoint{ "/mcp" };
 
+        /** Most threads for the legacy transport's handler tasks. They start on demand. */
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
         /** Maximum queued MCP handler tasks (0 = unlimited) */
         size_t max_queued_tasks{ 1024 };
 
         /**
-         * Number of worker threads in cpp-httplib's task queue. Each active
+         * Most threads for HTTP connections. They start on demand, and one
+         * that has no work for 10 s ends. Each active
          * SSE stream parks ONE httplib worker for its entire lifetime
          * (the chunked content provider blocks in wait_event). Httplib's own
          * default is max(8, hardware_concurrency()-1), which is too tight for
