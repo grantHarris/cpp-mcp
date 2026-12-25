@@ -43,6 +43,12 @@
 
 namespace mcp {
 
+// One shared empty object, so that a default costs no allocation per request.
+inline const std::shared_ptr<const json>& no_capabilities() {
+    static const auto empty = std::make_shared<const json>(json::object());
+    return empty;
+}
+
 /**
  * @brief Everything a handler may want to know about the request it is serving.
  *
@@ -62,7 +68,7 @@ struct request_context {
     std::string client_version;
     // Never null. Shared with the session, because the client chooses its size:
     // copying it for each request would let one client slow down all others.
-    std::shared_ptr<const json> client_capabilities = std::make_shared<const json>(json::object());
+    std::shared_ptr<const json> client_capabilities = no_capabilities();
     // The level in effect when the request arrived. Empty means the client asked
     // for no log messages, and send_log(ctx, ...) then sends nothing.
     std::optional<std::string> log_level;
@@ -146,7 +152,7 @@ struct session_info {
     std::string remote_addr;
     std::string protocol_version;
     // Never null. Shared, so that snapshots do not copy it under the server lock.
-    std::shared_ptr<const json> client_capabilities = std::make_shared<const json>(json::object());
+    std::shared_ptr<const json> client_capabilities = no_capabilities();
     int64_t connected_at_unix = 0;
     int64_t last_seen_unix = 0;
     uint64_t tool_call_count = 0;
@@ -754,7 +760,9 @@ public:
     /**
      * @brief Send a progress notification to the client that initiated a request
      * @param session_id The session ID of the client
-     * @param progress_token The progress token from the request's _meta.progressToken
+     * @param progress_token The progress token from the request's _meta.progressToken.
+     *        Nothing is sent unless it is a string or an integer: a client that
+     *        gave no token did not ask for progress.
      * @param progress Current progress value
      * @param total Optional total value (omit if indeterminate)
      * @param message Optional human-readable progress message

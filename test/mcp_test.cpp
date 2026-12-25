@@ -2406,3 +2406,46 @@ TEST_F(ServerTest, AmbiguousCallablesKeepTheLegacyForm) {
         EXPECT_EQ(-32601, call(method)["error"]["code"]) << method;
     }
 }
+
+// Without a handler there is nothing to call: the same answer as for an
+// unknown name, not an internal error.
+TEST_F(ServerTest, EmptyToolAndPromptHandlersAreNotFound) {
+    srv_->register_tool(tool_builder("t").with_description("T").build(), nullptr);
+    prompt p;
+    p.name = "p";
+    srv_->register_prompt(p, context_prompt_handler{});
+    auto [sid, _] = mcp_initialize(*cli_);
+    const auto call = [&, sid = sid](const char* method, const char* name) {
+        json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", method}, {"params", {{"name", name}}}};
+        return mcp_post(*cli_, "/mcp", req, sid)["_body"];
+    };
+    const auto tool_result = call("tools/call", "t")["result"];
+    EXPECT_TRUE(tool_result["isError"].get<bool>());
+    EXPECT_EQ("Tool not found: t", tool_result["content"][0]["text"]);
+    const auto prompt_error = call("prompts/get", "p")["error"];
+    EXPECT_EQ(-32602, prompt_error["code"]);
+    EXPECT_EQ("Prompt not found: p", prompt_error["message"]);
+}
+
+TEST_F(ServerTest, ProgressNeedsATokenFromTheClient) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    request_context ctx;
+    ctx.session_id = sid;
+    for (const json& none : {json(nullptr), json(true), json(1.5), json::object()}) {
+        srv_->send_progress(ctx, none, 0.25);
+    }
+    srv_->send_progress(ctx, "tok", 0.5);
+    srv_->send_progress(sid, 7, 0.75);
+    srv_->send_log(sid, "error", "test", "end-marker");
+    std::string received;
+    httplib::Client stream("127.0.0.1", port_);
+    stream.set_read_timeout(5);
+    stream.Get("/mcp", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}},
+               [&received](const char* data, size_t n) {
+                   received.append(data, n);
+                   return received.find("end-marker") == std::string::npos;
+               });
+    EXPECT_EQ(std::string::npos, received.find("0.25"));
+    EXPECT_NE(std::string::npos, received.find("\"progressToken\":\"tok\""));
+    EXPECT_NE(std::string::npos, received.find("\"progressToken\":7"));
+}

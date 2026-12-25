@@ -255,16 +255,15 @@ Log levels follow syslog severity: `debug`, `info`, `notice`, `warning`, `error`
 For long-running tool handlers, report progress back to the client:
 
 ```cpp
-srv.register_tool(long_tool, [&srv](const mcp::json& args, const std::string& session_id) -> mcp::json {
-    auto token = args.value("_meta", mcp::json::object()).value("progressToken", mcp::json(nullptr));
+srv.register_tool(long_tool, [&srv](const mcp::json& args, const mcp::request_context& ctx) -> mcp::json {
+    // Null when the client asked for no progress; send_progress() then does nothing.
+    const auto token = ctx.meta.value("progressToken", mcp::json());
 
     for (int i = 0; i < 100; i++) {
-        if (srv.is_cancelled(request_id, session_id)) {
+        if (srv.is_cancelled(ctx)) {
             return mcp::json::array({{{"type", "text"}, {"text", "Cancelled"}}});
         }
-        if (!token.is_null()) {
-            srv.send_progress(session_id, token, i, 100, "Step " + std::to_string(i));
-        }
+        srv.send_progress(ctx, token, i, 100, "Step " + std::to_string(i));
         // ... do work ...
     }
     return mcp::json::array({{{"type", "text"}, {"text", "Done"}}});
@@ -275,7 +274,7 @@ srv.register_tool(long_tool, [&srv](const mcp::json& args, const std::string& se
 
 ```cpp
 // Send to a specific session
-auto notif = mcp::request::create_notification("resource_updated", {{"uri", "app://status"}});
+auto notif = mcp::request::create_notification("resources/updated", {{"uri", "app://status"}});
 srv.send_request(session_id, notif);
 
 // Broadcast to all initialized sessions

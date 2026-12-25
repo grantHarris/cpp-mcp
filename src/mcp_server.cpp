@@ -1175,7 +1175,7 @@ void server::add_tool(const tool& tool, context_tool_handler handler) {
 
             std::string tool_name = params["name"];
             auto it = tools_.find(tool_name);
-            if (it == tools_.end()) {
+            if (it == tools_.end() || !it->second.second) {
                 return tool_error("Tool not found: " + tool_name);
             }
 
@@ -1279,7 +1279,7 @@ void server::add_prompt(const prompt& prompt, context_prompt_handler handler) {
 
             std::string prompt_name = params["name"];
             auto it = prompts_.find(prompt_name);
-            if (it == prompts_.end()) {
+            if (it == prompts_.end() || !it->second.second) {
                 throw mcp_exception(error_code::invalid_params, "Prompt not found: " + prompt_name);
             }
 
@@ -2349,7 +2349,7 @@ json server::handle_initialize(const request& req,
 
     // Handlers read this as an object. Null counts as absent: a default
     // constructed json is null, and our own sse_client sends it that way.
-    auto client_capabilities = std::make_shared<const json>(json::object());
+    auto client_capabilities = no_capabilities();
     if (params.contains("capabilities") && !params["capabilities"].is_null()) {
         if (!params["capabilities"].is_object()) {
             return response::create_error(req.id, error_code::invalid_params,
@@ -2539,6 +2539,9 @@ std::vector<std::string> server::get_active_sessions() const {
 
 void server::send_progress(const std::string& session_id, const json& progress_token,
                            double progress, double total, const std::string& message) {
+    if (!progress_token.is_string() && !progress_token.is_number_integer()) {
+        return; // The client asked for no progress.
+    }
     json params = {
         {"progressToken", progress_token},
         {"progress", progress}
