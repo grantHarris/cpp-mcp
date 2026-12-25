@@ -2483,6 +2483,8 @@ protected:
                    });
         return received;
     }
+    // Call once per session: the server may not have noticed yet that an earlier
+    // stream is gone, and could still hand it an event.
     std::string queued(const std::string& sid) {
         srv_->send_log(sid, "error", "test", "end-marker");
         const auto received = read_stream(sid, "end-marker");
@@ -2628,22 +2630,18 @@ TEST_F(LiveRegistrationTest, ReplacedHandlersAreDestroyedOutsideTheLock) {
 }
 
 TEST_F(LiveRegistrationTest, ListChangedIsSentOnceAndOnlyIfAdvertised) {
-    auto [sid, _] = mcp_initialize(*cli_);
     // The fixture registered a tool before start(): nobody to tell then.
-    EXPECT_EQ(0u, count(queued(sid), "list_changed"));
+    EXPECT_EQ(0u, count(queued(mcp_initialize(*cli_).first), "list_changed"));
 
+    auto [sid, _] = mcp_initialize(*cli_);
     // Resources do not advertise listChanged in the fixture.
     srv_->unregister_resource("test://hello");
     for (int i = 0; i < 300; ++i) {
         srv_->register_tool(tool_builder("t" + std::to_string(i)).with_description("T").build(), text_handler);
     }
-    auto received = queued(sid);
+    const auto received = queued(sid);
     EXPECT_EQ(1u, count(received, TOOLS_CHANGED));
     EXPECT_EQ(1u, count(received, "list_changed"));
-
-    // One that was delivered does not suppress the next.
-    EXPECT_TRUE(srv_->unregister_tool("t1"));
-    EXPECT_EQ(1u, count(queued(sid), TOOLS_CHANGED));
 }
 
 TEST_F(LiveRegistrationTest, ListChangedSurvivesAFullQueue) {
@@ -2661,8 +2659,12 @@ TEST_F(LiveRegistrationTest, SubscribersAreToldAboutUpdates) {
     auto [sid, _] = mcp_initialize(*cli_);
     auto [other, __] = mcp_initialize(*cli_);
 
+    const auto subscribe = [&](const std::string& session) {
+        EXPECT_TRUE(call(session, "resources/subscribe", hello).contains("result"));
+    };
+
     EXPECT_EQ(-32602, call(sid, "resources/subscribe", {{"uri", "test://nope"}})["error"]["code"]);
-    EXPECT_TRUE(call(sid, "resources/subscribe", hello).contains("result"));
+    subscribe(sid);
     srv_->notify_resource_updated("test://hello");
     srv_->notify_resource_updated("test://hello");
     srv_->notify_resource_updated("test://nope");
@@ -2671,20 +2673,50 @@ TEST_F(LiveRegistrationTest, SubscribersAreToldAboutUpdates) {
     EXPECT_NE(std::string::npos, received.find("\"uri\":\"test://hello\""));
     EXPECT_EQ(0u, count(queued(other), updated));
 
-    EXPECT_TRUE(call(sid, "resources/unsubscribe", hello).contains("result"));
+    const auto unsubscribed = mcp_initialize(*cli_).first;
+    subscribe(unsubscribed);
+    EXPECT_TRUE(call(unsubscribed, "resources/unsubscribe", hello).contains("result"));
     srv_->notify_resource_updated("test://hello");
-    EXPECT_EQ(0u, count(queued(sid), updated));
+    EXPECT_EQ(0u, count(queued(unsubscribed), updated));
+
+    const auto closed = mcp_initialize(*cli_).first;
+    subscribe(closed);
+    cli_->Delete("/mcp", {{"Mcp-Session-Id", closed}});
+    srv_->notify_resource_updated("test://hello"); // Must not touch the closed session.
 
     // Removing the resource ends its subscriptions, also for a later namesake.
-    EXPECT_TRUE(call(sid, "resources/subscribe", hello).contains("result"));
+    const auto removed = mcp_initialize(*cli_).first;
+    subscribe(removed);
     EXPECT_TRUE(srv_->unregister_resource("test://hello"));
     srv_->register_resource("test://hello", std::make_shared<text_resource>("test://hello", "h", "text/plain"));
     srv_->notify_resource_updated("test://hello");
-    EXPECT_EQ(0u, count(queued(sid), updated));
+    EXPECT_EQ(0u, count(queued(removed), updated));
+}
 
-    EXPECT_TRUE(call(sid, "resources/subscribe", hello).contains("result"));
-    cli_->Delete("/mcp", {{"Mcp-Session-Id", sid}});
-    srv_->notify_resource_updated("test://hello"); // Must not touch the closed session.
+TEST(EventDispatcher, SendOnceSkipsOnlyWhatIsStillQueued) {
+    event_dispatcher events;
+    std::string sent;
+    httplib::DataSink sink;
+    sink.write = [&sent](const char* data, size_t n) { sent.append(data, n); return true; };
+    const auto next = [&] {
+        sent.clear();
+        events.wait_event(&sink, std::chrono::milliseconds(0));
+        return sent;
+    };
+    EXPECT_TRUE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event("b"));
+    EXPECT_EQ("a", next());
+    EXPECT_TRUE(events.send_event_once("a")); // The first was delivered.
+    EXPECT_EQ("b", next());
+    EXPECT_EQ("a", next());
+
+    for (size_t i = 0; i < event_dispatcher::MAX_QUEUED_EVENTS; ++i) {
+        EXPECT_TRUE(events.send_event("x"));
+    }
+    EXPECT_FALSE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event_once("a", true));
+    EXPECT_TRUE(events.send_event_once("a"));
 }
 
 TEST_F(LiveRegistrationTest, PagesStayInPlaceWhenEntriesChange) {
