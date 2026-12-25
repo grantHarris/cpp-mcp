@@ -72,15 +72,22 @@ TEST(ThreadPool, AnIdleThreadEndsAndTheNextTaskStartsOne) {
 }
 
 TEST(ThreadPool, NoTaskIsLostWhileThreadsEnd) {
+    thread_pool pool(4, 0, 1ms);
+    for (int i = 0; i < 400; ++i) {
+        auto done = pool.enqueue([] {});
+        if (i % 4 == 0) std::this_thread::sleep_for(1ms);
+        // Here and not in the destructor, which wakes each thread.
+        ASSERT_EQ(std::future_status::ready, done.wait_for(5s)) << i;
+    }
+}
+
+TEST(ThreadPool, TheDestructorRunsWhatIsQueued) {
     std::atomic<int> done{0};
     {
-        thread_pool pool(4, 0, 1ms);
-        for (int i = 0; i < 400; ++i) {
-            pool.enqueue([&] { ++done; });
-            if (i % 4 == 0) std::this_thread::sleep_for(1ms);
-        }
-    } // the destructor runs what is queued
-    EXPECT_EQ(400, done);
+        thread_pool pool(1);
+        for (int i = 0; i < 20; ++i) pool.enqueue([&] { ++done; });
+    }
+    EXPECT_EQ(20, done);
 }
 
 TEST(ThreadPool, AFullQueueRefusesATask) {

@@ -11,7 +11,6 @@
 #include <memory>
 #include <queue>
 #include <stdexcept>
-#include <system_error>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -125,7 +124,7 @@ private:
         const auto self = workers_.emplace(workers_.end());
         try {
             *self = std::thread([this, self] { run(self); });
-        } catch (const std::system_error&) {
+        } catch (...) { // no thread to have, or no memory for it
             workers_.erase(self);
             if (workers_.empty()) {
                 throw;
@@ -142,8 +141,15 @@ private:
             });
             --free_threads_;
             if (!woken) {
-                // A thread cannot join itself: the next task or the destructor does.
+                // A thread cannot join itself, so each joins the ones that ended before it, and
+                // the next task or the destructor joins the last.
+                std::list<std::thread> earlier;
+                earlier.swap(ended_);
                 ended_.splice(ended_.end(), workers_, self);
+                lock.unlock();
+                for (std::thread& worker : earlier) {
+                    worker.join();
+                }
                 return;
             }
             if (tasks_.empty()) {
