@@ -91,6 +91,41 @@ TEST(StdioClientTest, ServerExitFailsCallsAndAllowsARestart) {
     EXPECT_TRUE(client.ping());
 }
 
+TEST(StdioClientTest, InitializeAgainStartsANewServer) {
+    stdio_client client(server_command());
+    ASSERT_TRUE(client.initialize("Test", "1"));
+    auto waiting = std::async(std::launch::async, [&] { client.send_request("silent"); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(client.initialize("Test", "1"));
+    EXPECT_THROW(waiting.get(), mcp_exception); // The old server had it.
+    EXPECT_TRUE(client.ping());
+
+    std::vector<std::future<bool>> several;
+    for (int i = 0; i < 4; ++i) {
+        several.push_back(std::async(std::launch::async, [&] { return client.initialize("Test", "1"); }));
+    }
+    for (auto& one : several) EXPECT_TRUE(one.get());
+    EXPECT_TRUE(client.ping());
+}
+
+// It still holds its output open, so only writing shows that it is no use.
+TEST(StdioClientTest, AServerThatClosesItsInputIsNotRunning) {
+    stdio_client client(server_command("close_stdin"));
+    for (int round = 0; round < 2; ++round) {
+        ASSERT_TRUE(client.initialize("Test", "1"));
+        const auto start = clock_type::now();
+        while (client.is_running() && seconds_since(start) < 10) {
+            try {
+                client.send_notification("x");
+            } catch (const mcp_exception&) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_FALSE(client.is_running());
+        EXPECT_THROW(client.send_request("echo"), mcp_exception);
+    }
+}
+
 // The server has gone, but the client has not noticed when it writes.
 TEST(StdioClientTest, WritingToAnExitedServerIsHarmless) {
     for (int i = 0; i < 20; ++i) {

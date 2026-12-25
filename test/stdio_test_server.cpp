@@ -9,10 +9,16 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#if defined(_WIN32)
+#include <io.h>
+#define STDIN_FILENO 0
+#else
+#include <unistd.h>
+#endif
 
 using json = nlohmann::ordered_json;
 
-static void send(const json& message) { std::cout << message.dump() << "\n" << std::flush; }
+static void send_message(const json& message) { std::cout << message.dump() << "\n" << std::flush; }
 
 static json next() {
     std::string line;
@@ -32,12 +38,16 @@ int main(int argc, char** argv) {
         const auto method = message.value("method", std::string());
         const json id = message.value("id", json());
         const json params = message.value("params", json::object());
-        const auto answer = [&](const json& result) { send({{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}); };
-        const auto fail = [&](const json& error) { send({{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}); };
+        const auto answer = [&](const json& result) { send_message({{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}); };
+        const auto fail = [&](const json& error) { send_message({{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}); };
 
         if (method == "initialize") {
             answer({{"protocolVersion", mode == "future" ? "2999-01-01" : mode == "old" ? "2024-11-05" : "2025-11-25"},
                     {"capabilities", {{"tools", json::object()}}}});
+            if (mode == "close_stdin") {
+                close(STDIN_FILENO);
+                std::this_thread::sleep_for(std::chrono::minutes(5));
+            }
             if (mode == "deaf") std::this_thread::sleep_for(std::chrono::minutes(5));
         } else if (method == "ping") {
             answer(json::object());
@@ -54,7 +64,7 @@ int main(int argc, char** argv) {
             // Requests of our own, with the id that the client is waiting on.
             json replies = json::array();
             for (const char* ours : {"ping", "sampling/createMessage"}) {
-                send({{"jsonrpc", "2.0"}, {"id", id}, {"method", ours}});
+                send_message({{"jsonrpc", "2.0"}, {"id", id}, {"method", ours}});
                 replies.push_back(next());
             }
             answer(replies);
