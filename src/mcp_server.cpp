@@ -47,13 +47,19 @@ mcp::json request_id_or_null(const mcp::json& message) {
     return nullptr;
 }
 
+// Serializes a message for the wire. Host data can hold invalid UTF-8, and a
+// plain dump() throws on it, which loses the whole reply.
+std::string wire(const mcp::json& message) {
+    return message.dump(-1, ' ', false, mcp::json::error_handler_t::replace);
+}
+
 void set_jsonrpc_error(httplib::Response& res,
                        int status,
                        const mcp::json& id,
                        mcp::error_code code,
                        const std::string& message) {
     res.status = status;
-    res.set_content(mcp::response::create_error(id, code, message).to_json().dump(),
+    res.set_content(wire(mcp::response::create_error(id, code, message).to_json()),
                     "application/json");
 }
 
@@ -110,6 +116,28 @@ bool schema_type_matches(const std::string& type, const mcp::json& value) {
     if (type == "boolean") return value.is_boolean();
     if (type == "null") return value.is_null();
     return false;
+}
+
+bool validate_size_constraint(const mcp::json& schema, const char* keyword,
+                              size_t actual, bool minimum, const std::string& path,
+                              const char* failure, std::string& error) {
+    if (!schema.contains(keyword)) {
+        return true;
+    }
+    // JSON Schema bounds are non-negative integers, and 3.0 is one. A bound
+    // that is not one fails closed rather than going silently unenforced.
+    const auto& bound = schema[keyword];
+    const double limit = bound.is_number() ? bound.get<double>() : -1;
+    if (limit < 0 || std::trunc(limit) != limit) {
+        error = path + " has invalid " + keyword + " schema";
+        return false;
+    }
+    const auto size = static_cast<double>(actual);
+    if (minimum ? size < limit : size > limit) {
+        error = path + failure;
+        return false;
+    }
+    return true;
 }
 
 bool validate_schema_combinators(const mcp::json& schema,
@@ -185,14 +213,10 @@ bool validate_object_schema(const mcp::json& schema,
         return false;
     }
 
-    if (schema.contains("minProperties") && schema["minProperties"].is_number_unsigned() &&
-        value.size() < schema["minProperties"].get<size_t>()) {
-        error = path + " has too few properties";
-        return false;
-    }
-    if (schema.contains("maxProperties") && schema["maxProperties"].is_number_unsigned() &&
-        value.size() > schema["maxProperties"].get<size_t>()) {
-        error = path + " has too many properties";
+    if (!validate_size_constraint(schema, "minProperties", value.size(), true, path,
+                                  " has too few properties", error) ||
+        !validate_size_constraint(schema, "maxProperties", value.size(), false, path,
+                                  " has too many properties", error)) {
         return false;
     }
 
@@ -344,14 +368,10 @@ bool validate_schema_type(const mcp::json& schema,
     }
 
     if (value.is_array()) {
-        if (schema.contains("minItems") && schema["minItems"].is_number_unsigned() &&
-            value.size() < schema["minItems"].get<size_t>()) {
-            error = path + " has too few items";
-            return false;
-        }
-        if (schema.contains("maxItems") && schema["maxItems"].is_number_unsigned() &&
-            value.size() > schema["maxItems"].get<size_t>()) {
-            error = path + " has too many items";
+        if (!validate_size_constraint(schema, "minItems", value.size(), true, path,
+                                      " has too few items", error) ||
+            !validate_size_constraint(schema, "maxItems", value.size(), false, path,
+                                      " has too many items", error)) {
             return false;
         }
         if (schema.contains("uniqueItems") && !schema["uniqueItems"].is_boolean()) {
@@ -382,14 +402,10 @@ bool validate_schema_type(const mcp::json& schema,
     if (value.is_string()) {
         const auto string_value = value.get<std::string>();
         const size_t length = utf8_code_point_count(string_value);
-        if (schema.contains("minLength") && schema["minLength"].is_number_unsigned() &&
-            length < schema["minLength"].get<size_t>()) {
-            error = path + " is too short";
-            return false;
-        }
-        if (schema.contains("maxLength") && schema["maxLength"].is_number_unsigned() &&
-            length > schema["maxLength"].get<size_t>()) {
-            error = path + " is too long";
+        if (!validate_size_constraint(schema, "minLength", length, true, path,
+                                      " is too short", error) ||
+            !validate_size_constraint(schema, "maxLength", length, false, path,
+                                      " is too long", error)) {
             return false;
         }
         if (schema.contains("pattern")) {
@@ -458,6 +474,45 @@ bool validate_tool_arguments(const mcp::json& schema,
                              std::string& error) {
     return validate_schema_type(schema, args, "arguments", error);
 }
+
+// Marks threads that run on a server's behalf: its HTTP and legacy pool
+// workers, heartbeat and maintenance threads, and whichever thread is running
+// its shutdown. Shutdown joins those threads, so stop() and ~server() must
+// know when they are on one. Marking the threads, not each callback entry
+// point, covers every callback a thread runs, including future ones.
+thread_local const mcp::server* current_server = nullptr;
+struct server_thread_scope {
+    const mcp::server* previous;
+    explicit server_thread_scope(const mcp::server* owner) : previous(current_server) {
+        current_server = owner;
+    }
+    ~server_thread_scope() { current_server = previous; }
+};
+
+// The threads for HTTP connections, with each request marked as running on a server thread. They start
+// on demand: an open SSE stream holds one for its lifetime, so the limit must be high, and httplib's
+// own pool starts all of them with the server.
+class server_task_queue : public httplib::TaskQueue {
+  public:
+    server_task_queue(const mcp::server* owner, unsigned int threads, size_t max_queued)
+        : owner_(owner), pool_(std::make_unique<mcp::thread_pool>(threads, max_queued)) {}
+    bool enqueue(std::function<void()> fn) override {
+        try {
+            pool_->enqueue([owner = owner_, fn = std::move(fn)] {
+                server_thread_scope scope(owner);
+                fn();
+            });
+            return true;
+        } catch (const std::runtime_error&) {
+            return false; // the queue is full, or the system has no thread: httplib closes the socket
+        }
+    }
+    void shutdown() override { pool_.reset(); }
+
+  private:
+    const mcp::server* owner_;
+    std::unique_ptr<mcp::thread_pool> pool_;
+};
 } // anonymous namespace
 
 namespace mcp {
@@ -479,6 +534,7 @@ server::server(const server::configuration& conf)
     , expose_error_details_(conf.expose_error_details)
     , auth_resource_metadata_url_(conf.auth_resource_metadata_url)
     , max_request_body_size_(conf.max_request_body_size)
+    , max_json_depth_(conf.max_json_depth)
     , max_queued_http_requests_(conf.max_queued_http_requests)
     , http_thread_pool_size_(conf.http_thread_pool_size > 0 ? conf.http_thread_pool_size : 64)
 {
@@ -510,8 +566,9 @@ server::server(const server::configuration& conf)
     // ceiling from hardware_concurrency.
     unsigned int pool_size = http_thread_pool_size_;
     size_t max_queued_http_requests = max_queued_http_requests_;
-    http_server_->new_task_queue = [pool_size, max_queued_http_requests]() {
-        return new httplib::ThreadPool(pool_size, max_queued_http_requests);
+    http_server_->new_task_queue = [this, pool_size,
+                                    max_queued_http_requests]() -> httplib::TaskQueue* {
+        return new server_task_queue(this, pool_size, max_queued_http_requests);
     };
 
     if (max_request_body_size_ > 0) {
@@ -539,11 +596,20 @@ server::server(const server::configuration& conf)
 }
 
 server::~server() {
+    if (current_server == this) {
+        // Shutdown joins this thread and then frees state it is still using.
+        LOG_ERROR("mcp::server destroyed from one of its own threads; "
+                  "destroy it from a thread the server does not own");
+        std::terminate();
+    }
     stop();
 }
 
 
 bool server::start(bool blocking) {
+    if (stop_in_progress_) {
+        return false;
+    }
     if (running_) {
         return true;  // Already running
     }
@@ -592,160 +658,218 @@ bool server::start(bool blocking) {
     });
     
     start_maintenance_thread();
-    
-    // Start server
-    if (blocking) {
-        running_ = true;
-        LOG_INFO("Starting server in blocking mode");
-        if (!http_server_->listen(host_.c_str(), port_)) {
+
+    // SO_REUSEADDR only -- explicitly NOT httplib's default, which sets
+    // SO_REUSEPORT wherever the platform defines it (Linux, macOS). Under
+    // SO_REUSEPORT a second process binds the same port happily and the
+    // kernel load-balances connections between them, so two servers both
+    // report success and each sees an arbitrary half of the traffic. For a
+    // control interface that is worse than failing: the operator gets a
+    // server that works when tested and drops requests in production.
+    //
+    // SO_REUSEADDR keeps the property actually wanted -- rebinding a port
+    // left in TIME_WAIT by a previous run, so a restart does not have to
+    // wait -- while still refusing a port another live listener holds.
+    http_server_->set_socket_options([](socket_t sock) {
+        int yes = 1;
+#ifdef _WIN32
+        setsockopt(sock,
+                   SOL_SOCKET,
+                   SO_REUSEADDR,
+                   reinterpret_cast<const char*>(&yes),
+                   sizeof(yes));
+#else
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+    });
+
+    // Bind on THIS thread, so start() returns the bind outcome as a fact.
+    //
+    // listen() bundles bind and accept-loop, so running it on the worker
+    // made failure observable only asynchronously: start() returned true
+    // for a server that never bound, and a host could do no better than
+    // poll is_running() or probe the port with a TCP connect. Neither is
+    // sound -- the listener may not have reached its failure yet, and on
+    // platforms that set SO_REUSEPORT a successful connect does not even
+    // prove who owns the port. bind_to_port() answers definitively before
+    // any of that guesswork starts.
+    if (!http_server_->bind_to_port(host_.c_str(), port_)) {
+        stop_maintenance_thread();
+        LOG_ERROR("Failed to bind ", host_, ":", port_);
+        return false;
+    }
+
+    // Set before spawning, not after. The old order let a listener that
+    // failed instantly clear running_ and then have it overwritten with
+    // true by this thread, latching "running" onto a dead server.
+    running_ = true;
+    started_ = true;
+
+    auto listener = std::make_shared<std::promise<bool>>();
+    auto listened = listener->get_future();
+    server_thread_ = std::make_unique<std::thread>([this, listener]() {
+        LOG_INFO("Serving on ", host_, ":", port_);
+        const bool clean = http_server_->listen_after_bind();
+        if (!clean) {
+            LOG_ERROR("Accept loop ended unexpectedly on ", host_, ":", port_);
+            http_server_->decommission();
             running_ = false;
             stop_maintenance_thread();
-            LOG_ERROR("Failed to start server on ", host_, ":", port_);
-            return false;
         }
-        return true;
-    } else {
-        // SO_REUSEADDR only -- explicitly NOT httplib's default, which sets
-        // SO_REUSEPORT wherever the platform defines it (Linux, macOS). Under
-        // SO_REUSEPORT a second process binds the same port happily and the
-        // kernel load-balances connections between them, so two servers both
-        // report success and each sees an arbitrary half of the traffic. For a
-        // control interface that is worse than failing: the operator gets a
-        // server that works when tested and drops requests in production.
-        //
-        // SO_REUSEADDR keeps the property actually wanted -- rebinding a port
-        // left in TIME_WAIT by a previous run, so a restart does not have to
-        // wait -- while still refusing a port another live listener holds.
-        http_server_->set_socket_options([](socket_t sock) {
-            int yes = 1;
-#ifdef _WIN32
-            setsockopt(sock,
-                       SOL_SOCKET,
-                       SO_REUSEADDR,
-                       reinterpret_cast<const char*>(&yes),
-                       sizeof(yes));
-#else
-            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-#endif
-        });
-
-        // Bind on THIS thread, so start() returns the bind outcome as a fact.
-        //
-        // listen() bundles bind and accept-loop, so running it on the worker
-        // made failure observable only asynchronously: start() returned true
-        // for a server that never bound, and a host could do no better than
-        // poll is_running() or probe the port with a TCP connect. Neither is
-        // sound -- the listener may not have reached its failure yet, and on
-        // platforms that set SO_REUSEPORT a successful connect does not even
-        // prove who owns the port. bind_to_port() answers definitively before
-        // any of that guesswork starts.
-        if (!http_server_->bind_to_port(host_.c_str(), port_)) {
-            stop_maintenance_thread();
-            LOG_ERROR("Failed to bind ", host_, ":", port_);
-            return false;
-        }
-
-        // Set before spawning, not after. The old order let a listener that
-        // failed instantly clear running_ and then have it overwritten with
-        // true by this thread, latching "running" onto a dead server.
-        running_ = true;
-
-        server_thread_ = std::make_unique<std::thread>([this]() {
-            LOG_INFO("Serving on ", host_, ":", port_);
-            if (!http_server_->listen_after_bind()) {
-                LOG_ERROR("Accept loop ended unexpectedly on ", host_, ":", port_);
-                running_ = false;
-                stop_maintenance_thread();
-            }
-        });
-        return true;
+        listener->set_value(clean);
+    });
+    // httplib::stop() only closes a running accept loop. A successful bind
+    // alone is insufficient: an immediate stop could otherwise happen
+    // before listen_after_bind sets its running flag, and then join forever.
+    http_server_->wait_until_ready();
+    if (!blocking) {
+        return running_;
     }
+    // Blocking mode waits for the same listener thread instead of serving
+    // on this one, so stop() can join the request workers in both modes.
+    LOG_INFO("Starting server in blocking mode");
+    return listened.get();
 }
 
 void server::stop() {
-    // running_ being false is not proof there is nothing to tear down. A failed
-    // listen() clears it from the listener thread while server_thread_ is still
-    // joinable, and ~unique_ptr<std::thread> on a joinable thread calls
-    // std::terminate -- so returning early here aborted the whole host process
-    // on the one path that matters: another process already holding the port.
-    // Bail only when there is genuinely nothing left to join.
-    const bool was_running = running_.exchange(false);
-    if (!was_running && !(server_thread_ && server_thread_->joinable())) {
+    // Clears stop_in_progress_ however the shutdown ends, so a throw cannot
+    // leave start() refusing and every later stop() waiting forever.
+    struct stop_guard {
+        server& self;
+        ~stop_guard() {
+            {
+                std::lock_guard<std::mutex> lock(self.stop_mutex_);
+                self.stop_in_progress_ = false;
+            }
+            self.stop_cv_.notify_all();
+        }
+    };
+
+    std::unique_lock<std::mutex> lock(stop_mutex_);
+    if (current_server == this) {
+        // Shutdown joins this thread, so it cannot wait for shutdown. Hand it
+        // to a thread of its own; a shutdown already running covers this call.
+        if (stop_in_progress_) {
+            return;
+        }
+        if (deferred_stop_thread_.joinable()) {
+            deferred_stop_thread_.join(); // Finished: it cleared stop_in_progress_.
+        }
+        // Report stopped at once, as a stop() that waits would. stop_impl()
+        // repeats this under mutex_, which orders it with session admission.
+        running_ = false;
+        stop_in_progress_ = true;
+        try {
+            deferred_stop_thread_ = std::thread([this] {
+                stop_guard guard{*this};
+                try {
+                    stop_impl();
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Exception while stopping MCP server: ", e.what());
+                } catch (...) {
+                    LOG_ERROR("Unknown exception while stopping MCP server");
+                }
+            });
+        } catch (...) {
+            stop_in_progress_ = false;
+            throw;
+        }
         return;
     }
 
-    LOG_INFO("Stopping MCP server on ", host_, ":", port_);
+    // Wait out any shutdown already running, re-checking after each join: a
+    // callback can start another one while the lock is released.
+    while (true) {
+        stop_cv_.wait(lock, [this] { return !stop_in_progress_; });
+        if (!deferred_stop_thread_.joinable()) {
+            break;
+        }
+        std::thread finished = std::move(deferred_stop_thread_);
+        lock.unlock();
+        finished.join();
+        lock.lock();
+    }
+    if (!started_) {
+        return; // Never started, or a shutdown already completed since.
+    }
+    stop_in_progress_ = true;
+    lock.unlock();
+    stop_guard guard{*this};
+    stop_impl();
+}
 
-    stop_maintenance_thread();
-    
-    // Copy all dispatchers and threads to avoid holding the lock for too long
-    std::vector<std::shared_ptr<event_dispatcher>> dispatchers_to_close;
-    std::vector<std::unique_ptr<std::thread>> threads_to_join;
+void server::stop_impl() {
+    // Cleanup hooks below may call stop() again. On a marked thread that sees
+    // the shutdown in progress and returns, instead of waiting on itself.
+    server_thread_scope scope(this);
 
+    // Admission checks and publishing new sessions use this same mutex.
+    // is_cancelled() reports true from here on.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-
-        // Copy all dispatchers
-        dispatchers_to_close.reserve(session_dispatchers_.size());
-        for (const auto& [_, dispatcher] : session_dispatchers_) {
-            dispatchers_to_close.push_back(dispatcher);
-        }
-
-        // Copy all threads
-        threads_to_join.reserve(sse_threads_.size());
-        for (auto& [_, thread] : sse_threads_) {
-            if (thread && thread->joinable()) {
-                threads_to_join.push_back(std::move(thread));
-            }
-        }
-
-        // Clear the maps
-        session_dispatchers_.clear();
-        sse_threads_.clear();
-        session_initialized_.clear();
-        session_protocol_versions_.clear();
-        session_log_levels_.clear();
-        cancelled_requests_.clear();
+        running_ = false;
     }
+    http_server_->stop();
+    stop_maintenance_thread();
 
-    // Close all copied dispatchers so any threads waiting in wait_event()
-    // wake up immediately instead of blocking on the keepalive timeout.
-    for (auto& dispatcher : dispatchers_to_close) {
-        if (dispatcher) {
-            dispatcher->close();
+    std::vector<std::string> sessions;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : session_dispatchers_) {
+            sessions.push_back(entry.first);
         }
     }
-
-    // Give threads some time to handle close events
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    
-    // Join all SSE threads unconditionally. We already closed their dispatchers
-    // above, which wakes them from wait_event / wait_for_close immediately,
-    // so join should complete within milliseconds. Detach is never safe here
-    // because the threads access server state (e.g. via close_session) and
-    // would cause use-after-free if they outlive the server.
-    for (auto& thread : threads_to_join) {
-        if (thread && thread->joinable()) {
-            try {
-                thread->join();
-            } catch (const std::exception& e) {
-                LOG_ERROR("Failed to join SSE thread: ", e.what());
-            }
-        }
+    // close_session owns exactly-once state removal and invokes host hooks
+    // outside mutex_. Hooks run before the waits below, so a hook can cancel
+    // the callbacks those waits are for.
+    for (const auto& session_id : sessions) {
+        close_session(session_id);
     }
 
+    // The HTTP listener joins its request workers. Admission is already shut
+    // down, and closing dispatchers wakes workers serving SSE responses.
     if (server_thread_ && server_thread_->joinable()) {
-        http_server_->stop();
-        try {
-            server_thread_->join();
-        } catch (const std::exception& e) {
-            LOG_ERROR("Failed to join server thread: ", e.what());
-        }
-    } else {
-        http_server_->stop();
+        server_thread_->join();
     }
-    
+
+    std::map<std::string, sse_thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        threads.swap(sse_threads_);
+    }
+    for (auto& entry : threads) {
+        if (entry.second.worker && entry.second.worker->joinable()) {
+            entry.second.worker->join();
+        }
+    }
+
+    // Accepted legacy requests may still be running or queued. The host frees
+    // what they use once stop() returns, so they must finish first. Nothing
+    // can enqueue more: the HTTP workers that do are joined above.
+    thread_pool_.wait_idle();
+    started_ = false;
     LOG_INFO("MCP server stopped");
+}
+
+void server::reap_finished_sse_threads() {
+    std::vector<std::unique_ptr<std::thread>> finished;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = sse_threads_.begin(); it != sse_threads_.end();) {
+            if (it->second.finished.wait_for(std::chrono::seconds(0)) ==
+                std::future_status::ready) {
+                finished.push_back(std::move(it->second.worker));
+                it = sse_threads_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& thread : finished) {
+        if (thread && thread->joinable()) {
+            thread->join();
+        }
+    }
 }
 
 bool server::is_running() const {
@@ -1075,6 +1199,10 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
             }
 
             if (tool_args.is_string()) {
+                const auto too_deep = nesting_error(tool_args.get_ref<const std::string&>());
+                if (!too_deep.empty()) {
+                    return tool_error("Invalid JSON arguments: " + too_deep);
+                }
                 try {
                     tool_args = json::parse(tool_args.get<std::string>());
                 } catch (const json::exception& e) {
@@ -1188,6 +1316,11 @@ std::vector<tool> server::get_tools() const {
     return tools;
 }
 
+std::string server::nesting_error(const std::string& text) const {
+    if (max_json_depth_ == 0 || !json_nesting_exceeds(text, max_json_depth_)) return {};
+    return "JSON nested deeper than " + std::to_string(max_json_depth_) + " levels";
+}
+
 void server::set_auth_handler(auth_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     auth_handler_ = std::move(handler);
@@ -1239,22 +1372,12 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
         return;
     }
 
-    // Enforce session limit
-    if (max_sessions_ > 0) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (session_dispatchers_.size() >= max_sessions_) {
-            LOG_WARNING("Max sessions reached (", max_sessions_, "), rejecting SSE connection");
-            res.status = 503;
-            res.set_content("{\"error\":\"Too many sessions\"}", "application/json");
-            return;
-        }
-    }
+    reap_finished_sse_threads();
 
     std::string session_id = generate_session_id();
     std::string session_uri = msg_endpoint_ + "?session_id=" + session_id;
     
-    // Setup SSE response headers
-    res.set_header("Content-Type", "text/event-stream");
+    // Setup SSE response headers (set_chunked_content_provider sets Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
     
@@ -1264,69 +1387,75 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     // Initialize activity time
     session_dispatcher->update_activity();
     
-    // Add session dispatcher to mapping table
+    auto completion = std::make_shared<std::promise<void>>();
+    auto finished = completion->get_future().share();
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_ || (max_sessions_ > 0 && session_dispatchers_.size() >= max_sessions_)) {
+            res.status = 503;
+            res.set_content("{\"error\":\"Server unavailable\"}", "application/json");
+            return;
+        }
         session_dispatchers_[session_id] = session_dispatcher;
-    }
-    
-    // Create session thread
-    auto thread = std::make_unique<std::thread>([this, res, session_id, session_uri, session_dispatcher]() {
-        try {
-            // Send initial session URI
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            std::stringstream ss;
-            ss << "event: endpoint\r\ndata: " << session_uri << "\r\n\r\n";
-            session_dispatcher->send_event(ss.str());
-            
-            // Update activity time (after sending message)
-            session_dispatcher->update_activity();
-            
-            // Periodic SSE keepalives. Use bare ":" comments rather than a
-            // custom "event: heartbeat" so spec-compliant clients ignore them
-            // outright; some MCP clients treat unknown event types as
-            // protocol violations and tear down the stream, which we saw on
-            // the Aurora device producing ~30-55s session lifetimes.
-            //
-            // Uses an interruptible wait so server::stop() (which calls
-            // dispatcher close()) can wake this thread immediately —
-            // previously a naked sleep_for(5s) meant stop() had to either
-            // wait up to 5s or detach the thread (hazardous: detached thread
-            // outlives server and crashes on use-after-free).
-            while (running_ && !session_dispatcher->is_closed()) {
-                auto timeout = std::chrono::seconds(5) +
-                               std::chrono::milliseconds(rand() % 500);
-                if (session_dispatcher->wait_for_close(timeout)) {
-                    break; // Dispatcher closed — exit cleanly
-                }
 
-                if (session_dispatcher->is_closed() || !running_) {
-                    break;
+        // Create session thread
+        auto thread = std::make_unique<std::thread>([this, session_id, session_uri, session_dispatcher, completion]() {
+            server_thread_scope scope(this);
+            try {
+                // Send initial session URI
+                if (session_dispatcher->wait_for_close(std::chrono::milliseconds(500))) {
+                    completion->set_value();
+                    return;
                 }
+                std::stringstream ss;
+                ss << "event: endpoint\r\ndata: " << session_uri << "\r\n\r\n";
+                session_dispatcher->send_event(ss.str());
+            
+                // Update activity time (after sending message)
+                session_dispatcher->update_activity();
+            
+                // Periodic SSE keepalives. Use bare ":" comments rather than a
+                // custom "event: heartbeat" so spec-compliant clients ignore them
+                // outright; some MCP clients treat unknown event types as
+                // protocol violations and tear down the stream, which we saw on
+                // the Aurora device producing ~30-55s session lifetimes.
+                //
+                // Uses an interruptible wait so server::stop() (which calls
+                // dispatcher close()) can wake this thread immediately —
+                // previously a naked sleep_for(5s) meant stop() had to either
+                // wait up to 5s or detach the thread (hazardous: detached thread
+                // outlives server and crashes on use-after-free).
+                while (running_ && !session_dispatcher->is_closed()) {
+                    auto timeout = std::chrono::seconds(5) +
+                                   std::chrono::milliseconds(rand() % 500);
+                    if (session_dispatcher->wait_for_close(timeout)) {
+                        break; // Dispatcher closed — exit cleanly
+                    }
 
-                try {
-                    bool sent = session_dispatcher->send_event(":\n\n");
-                    if (!sent) {
-                        LOG_WARNING("Failed to send keepalive, client may have closed connection: ", session_id);
+                    if (session_dispatcher->is_closed() || !running_) {
                         break;
                     }
-                    session_dispatcher->update_activity();
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Failed to send keepalive: ", e.what());
-                    break;
+
+                    try {
+                        bool sent = session_dispatcher->send_event(":\n\n");
+                        if (!sent) {
+                            LOG_WARNING("Failed to send keepalive, client may have closed connection: ", session_id);
+                            break;
+                        }
+                        session_dispatcher->update_activity();
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Failed to send keepalive: ", e.what());
+                        break;
+                    }
                 }
+            } catch (const std::exception& e) {
+                LOG_ERROR("SSE session thread exception: ", session_id, ", ", e.what());
             }
-        } catch (const std::exception& e) {
-            LOG_ERROR("SSE session thread exception: ", session_id, ", ", e.what());
-        }
         
-        close_session(session_id);
-    });
-    
-    // Store thread
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sse_threads_[session_id] = std::move(thread);
+            close_session(session_id);
+            completion->set_value();
+        });
+        sse_threads_.emplace(session_id, sse_thread{std::move(thread), std::move(finished)});
     }
     
     // Setup chunked content provider
@@ -1407,6 +1536,12 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     }
     
     // Parse request
+    const auto too_deep = nesting_error(req.body);
+    if (!too_deep.empty()) {
+        res.status = 400;
+        res.set_content(json{{"error", too_deep}}.dump(), "application/json");
+        return;
+    }
     json req_json;
     try {
         req_json = json::parse(req.body);
@@ -1461,6 +1596,10 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         try {
             const std::string remote_addr = req.remote_addr;
             thread_pool_.enqueue([this, mcp_req, session_id, remote_addr]() {
+                server_thread_scope scope(this);
+                if (!running_) {
+                    return; // Shutdown drops work that has not started.
+                }
                 process_request(mcp_req, session_id, remote_addr);
             });
         } catch (const std::exception& e) {
@@ -1480,12 +1619,18 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     try {
         const std::string remote_addr = req.remote_addr;
         thread_pool_.enqueue([this, mcp_req, session_id, remote_addr, dispatcher]() {
+            server_thread_scope scope(this);
+            // Shutdown drops work that has not started: its response can no
+            // longer be delivered, and stop() would wait out its side effects.
+            if (!running_) {
+                return;
+            }
             // Process the request
             json response_json = process_request(mcp_req, session_id, remote_addr);
 
             // Send response via SSE
             std::stringstream ss;
-            ss << "event: message\r\ndata: " << response_json.dump() << "\r\n\r\n";
+            ss << "event: message\r\ndata: " << wire(response_json) << "\r\n\r\n";
             bool result = dispatcher->send_event(ss.str());
 
             if (!result) {
@@ -1687,7 +1832,16 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         res.set_header("MCP-Protocol-Version", ver);
     }
 
-    // Parse JSON body
+    // Parse JSON body. Refuse deep nesting first: parse, copy and dump would
+    // recurse once per level.
+    const auto too_deep = nesting_error(req.body);
+    if (!too_deep.empty()) {
+        res.status = 400;
+        res.set_content(
+            response::create_error(nullptr, error_code::parse_error, too_deep).to_json().dump(),
+            "application/json");
+        return;
+    }
     json body;
     try {
         body = json::parse(req.body);
@@ -1792,27 +1946,33 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     // Has requests — process and decide response format
     // For initialize: create session, return inline JSON with Mcp-Session-Id header
     if (is_initialize) {
-        // Enforce session limit
-        if (max_sessions_ > 0) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (session_dispatchers_.size() >= max_sessions_) {
-                res.status = 503;
-                res.set_content("{\"error\":\"Too many sessions\"}", "application/json");
-                return;
-            }
-        }
-
         session_id = generate_session_id();
-
-        // Create session dispatcher for server-push via GET
         auto session_dispatcher = std::make_shared<event_dispatcher>();
         session_dispatcher->update_activity();
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (!running_ || (max_sessions_ > 0 && session_dispatchers_.size() >= max_sessions_)) {
+                res.status = 503;
+                res.set_content("{\"error\":\"Too many sessions or server stopping\"}", "application/json");
+                return;
+            }
             session_dispatchers_[session_id] = session_dispatcher;
         }
 
-        json result = handle_initialize(mcp_req, session_id, req.remote_addr);
+        // Every unsuccessful initialize must release its reservation, including
+        // exceptions thrown by validation or a host's session-open hook.
+        json result;
+        try {
+            result = handle_initialize(mcp_req, session_id, req.remote_addr);
+        } catch (...) {
+            close_session(session_id);
+            throw;
+        }
+        if (result.contains("error")) {
+            close_session(session_id);
+            res.set_content(wire(result), "application/json");
+            return;
+        }
 
         res.set_header("Mcp-Session-Id", session_id);
         // Override the placeholder set at the top of the handler now that we
@@ -1823,14 +1983,14 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
             res.set_header("MCP-Protocol-Version", negotiated);
         }
         res.set_header("Content-Type", "application/json");
-        res.set_content(result.dump(), "application/json");
+        res.set_content(wire(result), "application/json");
         return;
     }
 
     // Non-initialize request with an id: process synchronously and return inline JSON.
     json result = process_request(mcp_req, session_id, req.remote_addr);
     res.set_header("Content-Type", "application/json");
-    res.set_content(result.dump(), "application/json");
+    res.set_content(wire(result), "application/json");
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
@@ -1889,19 +2049,21 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         return;
     }
 
-    // Open SSE stream for server-initiated notifications
-    res.set_header("Content-Type", "text/event-stream");
+    // Open SSE stream for server-initiated notifications (set_chunked_content_provider sets
+    // Content-Type)
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
 
     // Emit an initial SSE comment immediately so clients know the stream is
     // established before the first keepalive interval elapses.
     auto sent_initial_comment = std::make_shared<std::atomic<bool>>(false);
+    const auto stream = dispatcher->attach_stream();
 
     // Use chunked content provider — same pattern as legacy SSE
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, session_id, dispatcher, sent_initial_comment](size_t, httplib::DataSink& sink) {
+        [this, session_id, dispatcher, sent_initial_comment, stream](size_t,
+                                                                     httplib::DataSink& sink) {
             try {
                 if (dispatcher->is_closed() || !running_) {
                     return false;
@@ -1914,7 +2076,8 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
                 }
 
                 dispatcher->update_activity();
-                bool result = dispatcher->wait_event(&sink);
+                bool result = dispatcher->wait_event(
+                    &sink, std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS), stream);
                 if (!result) {
                     return false;
                 }
@@ -1982,11 +2145,18 @@ json server::process_request(const request& req,
         if (req.method == "notifications/initialized") {
             set_session_initialized(session_id, true);
         } else if (req.method == "notifications/cancelled") {
-            // Track cancelled request IDs
+            // Only a running request can be cancelled. Ignoring other ids
+            // keeps a stream of cancels from growing memory without bound.
             if (req.params.contains("requestId")) {
-                std::string rid = req.params["requestId"].dump();
+                const std::string rid = req.params["requestId"].dump();
                 std::lock_guard<std::mutex> lock(mutex_);
-                cancelled_requests_[session_id].insert(rid);
+                auto session = in_flight_requests_.find(session_id);
+                if (session != in_flight_requests_.end()) {
+                    auto running = session->second.find(rid);
+                    if (running != session->second.end()) {
+                        running->second = true;
+                    }
+                }
             }
         }
 
@@ -2035,6 +2205,12 @@ json server::process_request(const request& req,
             }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                // The session may have closed while this request waited; do not
+                // recreate state that nothing would remove.
+                if (session_dispatchers_.count(session_id) == 0) {
+                    return response::create_error(req.id, error_code::invalid_request,
+                                                  "Session not found").to_json();
+                }
                 session_log_levels_[session_id] = level;
             }
             LOG_INFO("Session ", session_id, " set log level to: ", level);
@@ -2061,6 +2237,27 @@ json server::process_request(const request& req,
         }
         
         if (handler) {
+            const std::string rid = req.id.dump();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                in_flight_requests_[session_id][rid] = false;
+            }
+            struct in_flight_guard {
+                server& self;
+                const std::string& session_id;
+                const std::string& rid;
+                ~in_flight_guard() {
+                    std::lock_guard<std::mutex> lock(self.mutex_);
+                    auto session = self.in_flight_requests_.find(session_id);
+                    if (session != self.in_flight_requests_.end()) {
+                        session->second.erase(rid);
+                        if (session->second.empty()) {
+                            self.in_flight_requests_.erase(session);
+                        }
+                    }
+                }
+            } guard{*this, session_id, rid};
+
             // Call handler
             LOG_INFO("Calling method handler: ", req.method);            
             json result = handler(req.params, make_request_context(req, session_id, remote_addr));
@@ -2139,14 +2336,17 @@ json server::handle_initialize(const request& req,
     std::string client_version = "UnknownVersion";
     
     if (params.contains("clientInfo")) {
-        if (params["clientInfo"].contains("name")) {
-            client_name = params["clientInfo"]["name"];
+        const auto& client = params["clientInfo"];
+        if (!client.is_object() ||
+            (client.contains("name") && !client["name"].is_string()) ||
+            (client.contains("version") && !client["version"].is_string())) {
+            return response::create_error(req.id, error_code::invalid_params,
+                                          "Invalid clientInfo").to_json();
         }
-        if (params["clientInfo"].contains("version")) {
-            client_version = params["clientInfo"]["version"];
-        }
+        client_name = client.value("name", client_name);
+        client_version = client.value("version", client_version);
     }
-    
+
     // Log connection
     LOG_INFO("Client connected: ", client_name, " ", client_version);
     
@@ -2158,6 +2358,11 @@ json server::handle_initialize(const request& req,
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // A concurrent stop/delete can remove the reservation during validation.
+        if (!running_ || session_dispatchers_.count(session_id) == 0) {
+            return response::create_error(req.id, error_code::internal_error,
+                                          "Session closed during initialization").to_json();
+        }
         session_protocol_versions_[session_id] = negotiated_version;
 
         // clientInfo arrives once, here. Keeping it is what lets an operator
@@ -2232,7 +2437,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     
     // Send message
     std::stringstream ss;
-    ss << "event: message\r\ndata: " << message.dump() << "\r\n\r\n";
+    ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
     bool result = dispatcher->send_event(ss.str());
     
     if (!result) {
@@ -2340,10 +2545,18 @@ void server::send_progress(const std::string& session_id, const json& progress_t
 }
 
 bool server::is_cancelled(const json& request_id, const std::string& session_id) const {
+    // A stopping server cancels everything: no notifications/cancelled can
+    // still arrive, and stop() waits for these handlers to return.
+    if (!running_) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = cancelled_requests_.find(session_id);
-    if (it == cancelled_requests_.end()) return false;
-    return it->second.count(request_id.dump()) > 0;
+    auto session = in_flight_requests_.find(session_id);
+    if (session == in_flight_requests_.end()) {
+        return false;
+    }
+    auto running = session->second.find(request_id.dump());
+    return running != session->second.end() && running->second;
 }
 
 void server::send_log(const request_context& ctx, const std::string& level,
@@ -2432,10 +2645,10 @@ void server::set_session_initialized(const std::string& session_id, bool initial
         auto it = session_dispatchers_.find(session_id);
         bool has_dispatcher = (it != session_dispatchers_.end());
 
-        // For HTTP mode, we also track initialization in session_initialized_ map
-        // So we allow setting initialized state even without a dispatcher for HTTP sessions
+        // Both transports reserve a dispatcher. Never resurrect state after
+        // a concurrent deletion or shutdown removed it.
         if (!has_dispatcher) {
-            LOG_DEBUG("Setting initialization state for HTTP session: ", session_id);
+            return;
         }
 
         session_initialized_[session_id] = initialized;
@@ -2472,10 +2685,7 @@ std::string server::generate_session_id() const {
 }
 
 void server::start_maintenance_thread() {
-    if (session_timeout_ == 0) {
-        return;
-    }
-
+    // Reap completed heartbeat threads even when session expiry is disabled.
     std::lock_guard<std::mutex> lock(maintenance_mutex_);
     if (maintenance_thread_run_) {
         return;
@@ -2483,10 +2693,11 @@ void server::start_maintenance_thread() {
 
     maintenance_thread_run_ = true;
     maintenance_thread_ = std::make_unique<std::thread>([this]() {
+        server_thread_scope scope(this);
         const auto check_interval =
-            std::chrono::seconds(std::min(session_timeout_, 10u));
+            std::chrono::seconds(1);
         while (true) {
-            // Check at least once per configured timeout, capped at 10 seconds.
+            // Reclaim completed threads promptly, including with expiry disabled.
             std::unique_lock<std::mutex> lock(maintenance_mutex_);
             auto should_exit = maintenance_cond_.wait_for(lock, check_interval, [this] {
                 return !maintenance_thread_run_;
@@ -2499,6 +2710,7 @@ void server::start_maintenance_thread() {
 
             try {
                 check_inactive_sessions();
+                reap_finished_sse_threads();
             } catch (const std::exception& e) {
                 LOG_ERROR("Exception in maintenance thread: ", e.what());
             } catch (...) {
@@ -2580,7 +2792,7 @@ void server::close_session(const std::string& session_id) {
         session_protocol_versions_.erase(session_id);
         session_clients_.erase(session_id);
         session_log_levels_.erase(session_id);
-        cancelled_requests_.erase(session_id);
+        in_flight_requests_.erase(session_id);
         // Copy cleanup handlers so we can invoke them without holding the lock.
         cleanup_handlers_copy = session_cleanup_handler_;
     }
@@ -2609,10 +2821,8 @@ void server::close_session(const std::string& session_id) {
         // Defensive — the inner try/catch should have caught everything.
     }
 
-    // NOTE: we intentionally do NOT touch sse_threads_ here. The heartbeat
-    // thread may itself be calling close_session during its own exit, so we
-    // can't join from within it. server::stop() drains and joins all
-    // entries in sse_threads_ on shutdown.
+    // The heartbeat publishes completion after returning from cleanup. The
+    // maintenance loop / next SSE admission reaps it; stop() joins the rest.
 }
 
 } // namespace mcp

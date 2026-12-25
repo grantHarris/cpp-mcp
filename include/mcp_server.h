@@ -18,6 +18,7 @@
 // Include the HTTP library
 #include "httplib.h"
 
+#include <algorithm>
 #include <string>
 #include <map>
 #include <set>
@@ -33,6 +34,11 @@
 #include <deque>
 #include <optional>
 #include <utility>
+
+// How often a waiting SSE stream checks whether its client has gone away.
+#ifndef MCP_SSE_PEER_CHECK_MS
+#define MCP_SSE_PEER_CHECK_MS 250
+#endif
 
 
 namespace mcp {
@@ -180,10 +186,27 @@ public:
         close();
     }
 
-    bool wait_event(httplib::DataSink* sink, const std::chrono::milliseconds& timeout = std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS)) {
+    // Streamable HTTP GET streams are reconnectable: a disconnect ends that
+    // stream, not the session. Each GET attaches a new stream that supersedes
+    // the older ones, so a stale stream whose peer vanished without a FIN
+    // cannot take events meant for the client's reconnected stream.
+    uint64_t attach_stream() {
+        std::lock_guard<std::mutex> lk(m_);
+        cv_.notify_all();
+        return ++stream_;
+    }
+
+    // stream 0 is a legacy SSE stream, which is the session itself: a
+    // disconnect closes the dispatcher. Any other value is from attach_stream().
+    bool wait_event(
+        httplib::DataSink* sink,
+        const std::chrono::milliseconds& timeout = std::chrono::milliseconds(MCP_SSE_KEEPALIVE_MS),
+        uint64_t stream = 0) {
         if (!sink || closed_.load(std::memory_order_acquire)) {
             return false;
         }
+        const bool reconnectable = stream != 0;
+        const auto superseded = [&] { return reconnectable && stream != stream_; };
 
         std::string message_copy;
         {
@@ -200,11 +223,44 @@ public:
             // the consumer waited forever for a value that would never come,
             // while the second message also overwrote the first in the
             // single-slot message_ buffer (so the first event was lost).
-            bool result = cv_.wait_for(lk, timeout, [this] {
-                return !queue_.empty() || closed_.load(std::memory_order_acquire);
-            });
+            // Wait in short slices and check the peer between them. A client
+            // that disconnects is otherwise noticed only by the next write
+            // (the ~5 s heartbeat), and until then its session holds one of
+            // the max_sessions slots, so a few reconnecting clients can lock
+            // everyone else out with 503s.
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            bool result = false;
+            while (true) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                const auto slice = std::min(
+                    remaining, std::chrono::milliseconds(MCP_SSE_PEER_CHECK_MS));
+                result = cv_.wait_for(lk, std::max(slice, std::chrono::milliseconds(0)), [&] {
+                    return !queue_.empty() || closed_.load(std::memory_order_acquire) ||
+                           superseded();
+                });
+                if (result || closed_.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                if (sink->is_writable) {
+                    lk.unlock();
+                    const bool alive = sink->is_writable();
+                    lk.lock();
+                    if (!alive) {
+                        if (!reconnectable) {
+                            close_locked();
+                        }
+                        return false;
+                    }
+                }
+                // A connected stream is session activity. Otherwise a session
+                // whose only traffic is a GET waiting out a keepalive as long as
+                // the session timeout expires under the client.
+                last_activity_ = std::chrono::steady_clock::now();
+            }
 
-            if (closed_.load(std::memory_order_acquire)) {
+            if (closed_.load(std::memory_order_acquire) || superseded()) {
                 return false;
             }
 
@@ -213,11 +269,15 @@ public:
                 // connections and keep intermediaries from closing the stream.
                 try {
                     if (!sink->write(":\n\n", 3)) {
-                        close();
+                        if (!reconnectable) {
+                            close_locked();
+                        }
                         return false;
                     }
                 } catch (...) {
-                    close();
+                    if (!reconnectable) {
+                        close_locked();
+                    }
                     return false;
                 }
                 return true;
@@ -235,18 +295,24 @@ public:
             }
         }
 
+        bool written = false;
         try {
-            if (!message_copy.empty()) {
-                if (!sink->write(message_copy.data(), message_copy.size())) {
-                    close();
-                    return false;
-                }
-            }
-            return true;
+            written = sink->write(message_copy.data(), message_copy.size());
         } catch (...) {
+        }
+        if (written) {
+            return true;
+        }
+        if (!reconnectable) {
             close();
             return false;
         }
+        // The event was popped for a stream that just died. Put it back for
+        // the client's next stream instead of losing it.
+        std::lock_guard<std::mutex> lk(m_);
+        queue_.push_front(std::move(message_copy));
+        cv_.notify_all();
+        return false;
     }
 
     bool send_event(const std::string& message) {
@@ -283,18 +349,12 @@ public:
     }
     
     void close() {
-        bool was_closed = closed_.exchange(true, std::memory_order_release);
-        if (was_closed) {
-            return;
-        }
-        
-        try {
-            cv_.notify_all();
-        } catch (...) {
-            // Ignore exceptions
-        }
+        // Change the predicate under the waiter's mutex to avoid a lost wakeup
+        // between checking closed_ and entering condition_variable::wait.
+        std::lock_guard<std::mutex> lock(m_);
+        close_locked();
     }
-    
+
     bool is_closed() const {
         return closed_.load(std::memory_order_acquire);
     }
@@ -321,9 +381,15 @@ public:
     }
 
 private:
+    void close_locked() {
+        if (!closed_.exchange(true, std::memory_order_release)) {
+            cv_.notify_all();
+        }
+    }
     mutable std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::string> queue_;
+    uint64_t stream_ = 0;
     std::atomic<bool> closed_{false};
     std::chrono::steady_clock::time_point last_activity_{std::chrono::steady_clock::now()};
 };
@@ -368,13 +434,15 @@ public:
         /** Streamable HTTP endpoint path (2025-03-26 transport) */
         std::string mcp_endpoint{ "/mcp" };
 
+        /** Most threads for the legacy transport's handler tasks. They start on demand. */
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
         /** Maximum queued MCP handler tasks (0 = unlimited) */
         size_t max_queued_tasks{ 1024 };
 
         /**
-         * Number of worker threads in cpp-httplib's task queue. Each active
+         * Most threads for HTTP connections. They start on demand, and one
+         * that has no work for 10 s ends. Each active
          * SSE stream parks ONE httplib worker for its entire lifetime
          * (the chunked content provider blocks in wait_event). Httplib's own
          * default is max(8, hardware_concurrency()-1), which is too tight for
@@ -391,6 +459,15 @@ public:
 
         /** Maximum HTTP request body size in bytes (0 = cpp-httplib compiled default) */
         size_t max_request_body_size{ 1024 * 1024 };
+
+        /**
+         * Deepest nesting of objects and arrays a request may have (0 = no
+         * limit). A deeper body is refused before it is parsed: nlohmann's
+         * copy and dump recurse once per level, and a few KB nested a few
+         * thousand deep end a worker thread's stack. The same limit applies
+         * to tool arguments sent as a JSON string.
+         */
+        size_t max_json_depth{ 64 };
 
         /** Maximum concurrent sessions (0 = unlimited) */
         unsigned int max_sessions{ MCP_MAX_SESSIONS };
@@ -442,7 +519,9 @@ public:
     server(const server::configuration& conf);   
     
     /**
-     * @brief Destructor
+     * @brief Destructor. Stops the server. It must not run on one of this
+     * server's own threads (a callback or hook): shutdown joins those threads,
+     * so that aborts the process with a message.
      */
     ~server();
     
@@ -454,7 +533,17 @@ public:
     bool start(bool blocking = true);
     
     /**
-     * @brief Stop the server
+     * @brief Stop the server.
+     *
+     * Runs every session's cleanup hooks, then waits for all running and
+     * accepted callbacks to return. From the start of shutdown is_cancelled()
+     * reports true, so handlers must return once cancelled, and neither
+     * handlers nor hooks may block on a thread that is itself calling stop().
+     *
+     * Called on one of this server's own threads (from a callback or hook), it
+     * starts the shutdown and returns at once, because waiting would join the
+     * calling thread. From any other thread it returns only when shutdown has
+     * finished, including a shutdown another call already started.
      */
     void stop();
     
@@ -652,7 +741,8 @@ public:
      * @brief Check if a request has been cancelled
      * @param request_id The JSON-RPC request ID to check
      * @param session_id The session that sent the request
-     * @return True if the request was cancelled via notifications/cancelled
+     * @return True if the request was cancelled via notifications/cancelled,
+     *         or the server is no longer running (for example, stopping)
      */
     bool is_cancelled(const json& request_id, const std::string& session_id) const;
 
@@ -706,8 +796,22 @@ private:
     // Server thread (for non-blocking mode)
     std::unique_ptr<std::thread> server_thread_;
 
-    // SSE thread
-    std::map<std::string, std::unique_ptr<std::thread>> sse_threads_;
+    // Completion is published only after a heartbeat stops accessing session
+    // state. Finished threads can then be joined outside mutex_.
+    struct sse_thread {
+        std::unique_ptr<std::thread> worker;
+        std::shared_future<void> finished;
+    };
+    std::map<std::string, sse_thread> sse_threads_;
+    std::atomic<bool> stop_in_progress_{false};
+    // From a start() that bound until the shutdown after it completes.
+    std::atomic<bool> started_{false};
+    std::mutex stop_mutex_;
+    std::condition_variable stop_cv_;
+    std::thread deferred_stop_thread_;
+    void stop_impl();
+    void reap_finished_sse_threads();
+    friend struct server_test_access;
 
     // Event dispatcher for server-sent events
     event_dispatcher sse_dispatcher_;
@@ -793,6 +897,10 @@ private:
 
     // Request/body and queue limits
     size_t max_request_body_size_ = 1024 * 1024;
+    size_t max_json_depth_ = 64;
+
+    // The refusal for text nested deeper than max_json_depth_, or empty.
+    std::string nesting_error(const std::string& text) const;
     size_t max_queued_http_requests_ = 128;
 
     // Number of httplib worker threads (set on http_server_->new_task_queue
@@ -893,8 +1001,9 @@ private:
         return auto_lock(mutex_);
     }
 
-    // Cancelled request tracking (session_id -> set of request IDs)
-    std::map<std::string, std::set<std::string>> cancelled_requests_;
+    // Running method requests and whether each was cancelled (session_id ->
+    // request id -> cancelled). Entries live only while their handler runs.
+    std::map<std::string, std::map<std::string, bool>> in_flight_requests_;
 
     // Session management and maintenance
     void start_maintenance_thread();

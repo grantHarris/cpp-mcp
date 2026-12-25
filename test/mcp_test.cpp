@@ -29,9 +29,9 @@ static int next_port() {
 
 // POST a JSON-RPC request to the Streamable HTTP endpoint and return the
 // parsed JSON response body.
-static json mcp_post(httplib::Client& cli, const std::string& path,
-                     const json& body, const std::string& session_id = "",
-                     const httplib::Headers& extra_headers = {}) {
+static json mcp_post_text(httplib::Client& cli, const std::string& path,
+                          const std::string& body, const std::string& session_id = "",
+                          const httplib::Headers& extra_headers = {}) {
     httplib::Headers headers;
     headers.emplace("Content-Type", "application/json");
     headers.emplace("Accept", "application/json, text/event-stream");
@@ -41,7 +41,7 @@ static json mcp_post(httplib::Client& cli, const std::string& path,
     for (const auto& header : extra_headers) {
         headers.emplace(header.first, header.second);
     }
-    auto res = cli.Post(path, headers, body.dump(), "application/json");
+    auto res = cli.Post(path, headers, body, "application/json");
     if (!res) return json{{"_http_error", true}};
     json out;
     out["_status"] = res->status;
@@ -57,6 +57,17 @@ static json mcp_post(httplib::Client& cli, const std::string& path,
         out["_session_id"] = res->get_header_value("Mcp-Session-Id");
     }
     return out;
+}
+
+static json mcp_post(httplib::Client& cli, const std::string& path,
+                     const json& body, const std::string& session_id = "",
+                     const httplib::Headers& extra_headers = {}) {
+    return mcp_post_text(cli, path, body.dump(), session_id, extra_headers);
+}
+
+// An array nested `depth` levels deep, as JSON text.
+static std::string nested_array(size_t depth) {
+    return std::string(depth, '[') + std::string(depth, ']');
 }
 
 // Initialize via Streamable HTTP and return {session_id, response_json}
@@ -217,6 +228,25 @@ TEST(ThreadPool, ZeroThreadsFallsBackToOneWorker) {
     auto result = pool.enqueue([] { return 42; });
     ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     EXPECT_EQ(result.get(), 42);
+}
+
+// server::stop() frees session state once wait_idle() returns, so a task's
+// captures must already be destroyed by then.
+TEST(ThreadPool, WaitIdleWaitsForTaskCapturesToBeDestroyed) {
+    thread_pool pool(1);
+    std::atomic<bool> destroyed{false};
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::shared_ptr<int> capture(new int(0), [&destroyed](int* p) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        delete p;
+        destroyed = true;
+    });
+    pool.enqueue([capture, released] { released.wait(); });
+    capture.reset(); // The worker now owns the last reference.
+    release.set_value();
+    pool.wait_idle();
+    EXPECT_TRUE(destroyed);
 }
 
 // ===========================================================================
@@ -469,6 +499,42 @@ TEST_F(ServerTest, AcceptsMissingProtocolVersionHeader) {
     json ping = {{"jsonrpc", "2.0"}, {"id", 99}, {"method", "ping"}};
     auto res = mcp_post(*cli_, "/mcp", ping, sid);  // helper omits the header
     EXPECT_EQ(res["_status"], 200);
+}
+
+// Opens an SSE stream and returns its status and every Content-Type value, then cancels:
+// the stream never ends on its own.
+static std::pair<int, std::vector<std::string>> sse_content_types(
+    httplib::Client& cli, const std::string& path, const httplib::Headers& headers = {}) {
+    int status = 0;
+    std::vector<std::string> types;
+    cli.Get(path, headers,
+            [&](const httplib::Response& r) {
+                status = r.status;
+                auto range = r.headers.equal_range("Content-Type");
+                for (auto it = range.first; it != range.second; ++it) {
+                    types.push_back(it->second);
+                }
+                return false;
+            },
+            [](const char*, size_t) { return false; });
+    return {status, types};
+}
+
+// A repeated Content-Type reads as "text/event-stream, text/event-stream", which strict
+// clients (the MCP Python SDK 2.x) refuse.
+TEST_F(ServerTest, LegacySseStreamSendsOneContentType) {
+    auto [status, types] = sse_content_types(*cli_, "/sse");
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(types, std::vector<std::string>{"text/event-stream"});
+}
+
+TEST_F(ServerTest, StreamableHttpGetStreamSendsOneContentType) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    ASSERT_FALSE(sid.empty());
+    auto [status, types] = sse_content_types(
+        *cli_, "/mcp", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}});
+    EXPECT_EQ(status, 200);
+    EXPECT_EQ(types, std::vector<std::string>{"text/event-stream"});
 }
 
 // Origin allowlist with HTTP 403 (spec 2025-11-25).
@@ -998,6 +1064,82 @@ TEST_F(ServerTest, ToolCall) {
 // CallToolResult with isError:true, not as JSON-RPC -32602 protocol errors,
 // so the model can self-correct on the next attempt.
 
+// A request nested a few thousand levels deep is only a few KB, but nlohmann's
+// copy and dump recurse once per level and end a worker thread's stack (a
+// release build at about 3,000 levels, ASan at about 100). The server refuses
+// it before parsing, with or without a session.
+
+TEST(JsonNesting, CountsObjectsAndArraysButNotBracketsInStrings) {
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":[1,{"b":2}]})", 3));
+    EXPECT_TRUE(json_nesting_exceeds(R"({"a":[1,{"b":[2]}]})", 3));
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":"[[[[{{{{"})", 1));
+    EXPECT_FALSE(json_nesting_exceeds(R"({"a":"\"[[[[\\"})", 1));
+    EXPECT_TRUE(json_nesting_exceeds(R"({"a":"\\",[[]]})", 2));
+    EXPECT_FALSE(json_nesting_exceeds(nested_array(64), 64));
+    EXPECT_TRUE(json_nesting_exceeds(nested_array(65), 64));
+    EXPECT_FALSE(json_nesting_exceeds("]]]]{}", 1));
+}
+
+TEST_F(ServerTest, DeeplyNestedInitializeIsRefusedAndTheServerStaysUp) {
+    const std::string body =
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":")" +
+        std::string(LATEST_MCP_VERSION) +
+        R"(","capabilities":{},"clientInfo":{"name":"deep","version":"1"},"x":)" +
+        nested_array(3000) + "}}";
+    auto res = mcp_post_text(*cli_, "/mcp", body);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(res["_status"], 400);
+    EXPECT_EQ(res["_body"]["error"]["code"], static_cast<int>(error_code::parse_error));
+    auto [sid, init] = mcp_initialize(*cli_);
+    EXPECT_FALSE(sid.empty()) << "the server answers the next request";
+}
+
+TEST_F(ServerTest, DeeplyNestedToolArgumentsAreRefused) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::string body =
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":)" +
+        nested_array(3000) + "}}}";
+    auto res = mcp_post_text(*cli_, "/mcp", body, sid);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    EXPECT_EQ(res["_status"], 400);
+    json ping = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "ping"}};
+    EXPECT_EQ(mcp_post(*cli_, "/mcp", ping, sid)["_status"], 200);
+}
+
+TEST_F(ServerTest, DeeplyNestedArgumentsInAStringAreAToolError) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"},
+                {"params", {{"name", "echo"},
+                            {"arguments", R"({"text":)" + nested_array(3000) + "}"}}}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    ASSERT_FALSE(res.contains("_http_error")) << "the server ended";
+    ASSERT_EQ(res["_status"], 200);
+    EXPECT_EQ(res["_body"]["result"]["isError"], true);
+    const std::string text = res["_body"]["result"]["content"][0]["text"];
+    EXPECT_NE(text.find("nested deeper than 64 levels"), std::string::npos) << text;
+}
+
+TEST_F(ServerTest, DeeplyNestedLegacyMessageIsRefused) {
+    auto res = cli_->Post("/message?session_id=missing",
+                          R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":)" +
+                              nested_array(3000) + "}}",
+                          "application/json");
+    ASSERT_TRUE(res) << "the server ended";
+    EXPECT_EQ(res->status, 400);
+    EXPECT_NE(res->body.find("nested deeper than"), std::string::npos) << res->body;
+}
+
+TEST_F(ServerTest, NestingWithinTheLimitIsAccepted) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/call"},
+                {"params", {{"name", "echo"},
+                            {"arguments", {{"text", "hello"}}},
+                            {"_meta", json::parse(nested_array(50))}}}};
+    auto res = mcp_post(*cli_, "/mcp", req, sid);
+    ASSERT_EQ(res["_status"], 200);
+    EXPECT_EQ(res["_body"]["result"]["content"][0]["text"], "hello");
+}
+
 TEST_F(ServerTest, ToolCallUnknownReturnsToolError) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
@@ -1405,8 +1547,9 @@ TEST_F(ServerTest, CancellationTracking) {
     auto res = mcp_post(*cli_, "/mcp", cancel, sid);
     EXPECT_EQ(res["_status"], 202);
 
-    // Server should now report that request 42 is cancelled
-    EXPECT_TRUE(srv_->is_cancelled(42, sid));
+    // Request 42 is not running, so the cancel is ignored. Cancelling a
+    // running request: LifecycleTest.CancelMarksOnlyRunningRequests.
+    EXPECT_FALSE(srv_->is_cancelled(42, sid));
     EXPECT_FALSE(srv_->is_cancelled(99, sid));
 }
 
@@ -1781,6 +1924,64 @@ TEST(EventDispatcher, OverflowReturnsFalseRatherThanBlocking) {
     EXPECT_TRUE(dispatcher.send_event("y"));
 }
 
+// Streamable HTTP GET streams are reconnectable: an event whose write failed
+// must reach the client's next stream rather than vanish with the dead one.
+TEST(EventDispatcher, ReconnectableStreamKeepsEventWhoseWriteFailed) {
+    event_dispatcher dispatcher;
+    ASSERT_TRUE(dispatcher.send_event("event-1"));
+
+    httplib::DataSink dead;
+    dead.write = [](const char*, size_t) { return false; };
+    dead.is_writable = [] { return false; };
+    EXPECT_FALSE(dispatcher.wait_event(&dead, std::chrono::milliseconds(50),
+                                       dispatcher.attach_stream()));
+    EXPECT_FALSE(dispatcher.is_closed());
+
+    std::string out;
+    httplib::DataSink live;
+    live.write = [&out](const char* data, size_t len) {
+        out.append(data, len);
+        return true;
+    };
+    live.is_writable = [] { return true; };
+    EXPECT_TRUE(dispatcher.wait_event(&live, std::chrono::milliseconds(50),
+                                      dispatcher.attach_stream()));
+    EXPECT_EQ("event-1", out);
+}
+
+// A peer that vanished without a FIN leaves its GET writable for minutes. Once
+// the client reconnects, that stale stream must stop taking its events.
+TEST(EventDispatcher, NewerStreamSupersedesOlderStream) {
+    event_dispatcher dispatcher;
+    std::string stale_out;
+    httplib::DataSink stale;
+    stale.write = [&stale_out](const char* data, size_t len) {
+        stale_out.append(data, len);
+        return true;
+    };
+    stale.is_writable = [] { return true; };
+    const auto first = dispatcher.attach_stream();
+    auto parked = std::async(std::launch::async, [&] {
+        return dispatcher.wait_event(&stale, std::chrono::seconds(5), first);
+    });
+    const auto second = dispatcher.attach_stream();
+    ASSERT_EQ(std::future_status::ready, parked.wait_for(std::chrono::seconds(1)));
+    EXPECT_FALSE(parked.get());
+
+    ASSERT_TRUE(dispatcher.send_event("event-1"));
+    EXPECT_FALSE(dispatcher.wait_event(&stale, std::chrono::milliseconds(50), first));
+    std::string out;
+    httplib::DataSink live;
+    live.write = [&out](const char* data, size_t len) {
+        out.append(data, len);
+        return true;
+    };
+    live.is_writable = [] { return true; };
+    EXPECT_TRUE(dispatcher.wait_event(&live, std::chrono::milliseconds(50), second));
+    EXPECT_EQ("event-1", out);
+    EXPECT_TRUE(stale_out.empty());
+}
+
 // clientInfo is the only identity a client volunteers, and it arrives once at
 // initialize. Discarding it leaves a server operator unable to tell their own
 // tooling apart from a client they did not start -- which matters most when the
@@ -1872,6 +2073,11 @@ TEST_F(ServerTest, CleanupHandlersReceiveOnlyTheClosingSessionId) {
     const auto remaining = srv_->get_sessions();
     ASSERT_EQ(1u, remaining.size());
     EXPECT_EQ(sid_b, remaining.front().session_id);
+    auto deleted_b = cli_->Delete("/mcp", {{"Mcp-Session-Id", sid_b}});
+    ASSERT_TRUE(deleted_b);
+    EXPECT_EQ(200, deleted_b->status);
+    EXPECT_EQ((std::vector<std::string>{sid_a, sid_b}), first_seen);
+    EXPECT_EQ(first_seen, second_seen);
 }
 
 // Re-registering under the same key replaces, matching register_session_cleanup.
