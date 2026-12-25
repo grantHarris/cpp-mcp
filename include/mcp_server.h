@@ -19,6 +19,7 @@
 #include "httplib.h"
 
 #include <algorithm>
+#include <iosfwd>
 #include <string>
 #include <map>
 #include <set>
@@ -578,6 +579,25 @@ public:
      * @return True if the server started successfully
      */
     bool start(bool blocking = true);
+
+    /**
+     * @brief Start the server using stdio transport
+     *
+     * Reads newline-delimited JSON-RPC messages from std::cin and writes
+     * responses and server notifications to std::cout. Blocks until stdin
+     * reaches EOF, stdout fails, or stop() is called.
+     *
+     * Server logs go to std::cerr. Handlers must not write to std::cout.
+     */
+    void start_stdio();
+
+    /**
+     * @brief Start the server using stdio transport on the given streams
+     *
+     * Reads newline-delimited JSON-RPC messages from @p in and writes
+     * responses and server notifications to @p out.
+     */
+    void start_stdio(std::istream& in, std::ostream& out);
     
     /**
      * @brief Stop the server.
@@ -907,6 +927,12 @@ private:
     
     // Session-specific event dispatchers
     std::map<std::string, std::shared_ptr<event_dispatcher>> session_dispatchers_;
+
+    // Active stdio transport session, when running via start_stdio().
+    struct stdio_sink;
+    std::atomic<bool> stdio_active_{false};
+    std::string stdio_session_id_;
+    std::shared_ptr<stdio_sink> stdio_sink_;
 
     // Endpoint paths
     std::string sse_endpoint_;

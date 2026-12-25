@@ -24,6 +24,7 @@ set(TEST_SOURCES
     mcp_test.cpp
     mcp_lifecycle_test.cpp
     mcp_stdio_client_test.cpp
+    mcp_stdio_server_test.cpp
     mcp_thread_pool_test.cpp
 )
 
@@ -43,6 +44,13 @@ target_link_libraries(stdio_test_server PRIVATE mcp)
 add_dependencies(${TEST_PROJECT_NAME} stdio_test_server)
 target_compile_definitions(${TEST_PROJECT_NAME} PRIVATE
     STDIO_TEST_SERVER="$<TARGET_FILE:stdio_test_server>")
+
+# Real mcp::server::start_stdio() executable for end-to-end stdio_client tests
+add_executable(stdio_real_server ../examples/stdio_server_example.cpp)
+target_link_libraries(stdio_real_server PRIVATE mcp)
+add_dependencies(${TEST_PROJECT_NAME} stdio_real_server)
+target_compile_definitions(${TEST_PROJECT_NAME} PRIVATE
+    STDIO_REAL_SERVER="$<TARGET_FILE:stdio_real_server>")
 
 # Suppress warnings in test code for external library headers
 target_compile_options(${TEST_PROJECT_NAME} PRIVATE -w)

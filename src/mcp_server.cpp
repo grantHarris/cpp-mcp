@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
+#include <iostream>
 #include <random>
 #include <regex>
 #include <sys/stat.h>
@@ -39,6 +40,75 @@ bool starts_with_case_insensitive(const std::string& value, const std::string& p
 
 bool is_valid_jsonrpc_id(const mcp::json& id) {
     return id.is_null() || id.is_string() || id.is_number_integer() || id.is_number_unsigned();
+}
+
+// MCP request ids must be strings or integers (never null, bool, or float).
+bool is_strict_jsonrpc_id(const mcp::json& id) {
+    return id.is_string() || id.is_number_integer();
+}
+
+// Reads one newline-delimited message from `in` without buffering an oversized
+// line in memory. Returns false on EOF when no bytes were read.
+bool read_stdio_line(std::istream& in, std::string& line, size_t max_bytes, bool& too_long) {
+    line.clear();
+    too_long = false;
+    if (!in) {
+        return false;
+    }
+    if (max_bytes == 0) {
+        if (!std::getline(in, line)) {
+            return false;
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        return true;
+    }
+
+    std::array<char, 4096> chunk;
+    bool got_any = false;
+    while (true) {
+        in.getline(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        const std::streamsize extracted = in.gcount();
+        if (extracted == 0 && (!in.fail() || in.eof())) {
+            return got_any;
+        }
+        const bool hit_buffer_limit = in.fail() && !in.eof();
+        // getline includes '\n' in gcount() when found, without storing it in chunk.
+        size_t payload = static_cast<size_t>(extracted);
+        const bool saw_newline = !hit_buffer_limit && !in.eof() && payload > 0;
+        if (saw_newline) {
+            --payload;
+        }
+        if (payload > 0 || saw_newline) {
+            got_any = true;
+        }
+        if (!too_long) {
+            if (line.size() + payload > max_bytes) {
+                if (saw_newline && line.size() + payload == max_bytes + 1 &&
+                    payload > 0 && chunk[payload - 1] == '\r') {
+                    line.append(chunk.data(), payload - 1);
+                } else {
+                    too_long = true;
+                    line.clear();
+                }
+            } else if (payload > 0) {
+                line.append(chunk.data(), payload);
+            }
+        }
+        if (hit_buffer_limit) {
+            in.clear(in.rdstate() & ~std::ios::failbit);
+            continue;
+        }
+        if (in.bad()) {
+            return false;
+        }
+        break;
+    }
+    if (!too_long && !line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    return got_any;
 }
 
 mcp::json request_id_or_null(const mcp::json& message) {
@@ -632,6 +702,36 @@ class server_task_queue : public httplib::TaskQueue {
 
 namespace mcp {
 
+struct server::stdio_sink {
+    std::mutex mutex;
+    std::ostream* out = nullptr;
+    bool failed = false;
+
+    explicit stdio_sink(std::ostream* stream) : out(stream) {}
+
+    bool write_line(const std::string& json_line) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!out || failed) {
+            return false;
+        }
+        (*out) << json_line << '\n' << std::flush;
+        if (!(*out)) {
+            failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool has_failed() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return failed;
+    }
+
+    void detach() {
+        std::lock_guard<std::mutex> lock(mutex);
+        out = nullptr;
+    }
+};
 
 server::server(const server::configuration& conf)
     : host_(conf.host)
@@ -722,7 +822,7 @@ server::~server() {
 
 
 bool server::start(bool blocking) {
-    if (stop_in_progress_) {
+    if (stop_in_progress_ || stdio_active_) {
         return false;
     }
     if (running_) {
@@ -844,6 +944,343 @@ bool server::start(bool blocking) {
     // on this one, so stop() can join the request workers in both modes.
     LOG_INFO("Starting server in blocking mode");
     return listened.get();
+}
+
+void server::start_stdio() {
+    start_stdio(std::cin, std::cout);
+}
+
+void server::start_stdio(std::istream& in, std::ostream& out) {
+    std::string session_id;
+    std::shared_ptr<stdio_sink> sink;
+    {
+        std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+        if (stop_in_progress_ || started_ || running_ || stdio_active_) {
+            LOG_WARNING("Cannot start stdio transport: server is already running or stopping");
+            return;
+        }
+        session_id = generate_session_id();
+        sink = std::make_shared<stdio_sink>(&out);
+        auto dispatcher = std::make_shared<event_dispatcher>();
+        dispatcher->update_activity();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stdio_session_id_ = session_id;
+            stdio_sink_ = sink;
+            session_dispatchers_[session_id] = std::move(dispatcher);
+            running_ = true;
+            started_ = true;
+            stdio_active_ = true;
+        }
+    }
+
+    std::mutex pending_mutex;
+    std::condition_variable pending_cv;
+    size_t pending_tasks = 0;
+
+    auto wait_pending = [&]() {
+        std::unique_lock<std::mutex> lk(pending_mutex);
+        pending_cv.wait(lk, [&]() { return pending_tasks == 0; });
+    };
+
+    auto erase_in_flight = [&](const std::string& rid) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto session = in_flight_requests_.find(session_id);
+        if (session != in_flight_requests_.end()) {
+            session->second.erase(rid);
+            if (session->second.empty()) {
+                in_flight_requests_.erase(session);
+            }
+        }
+    };
+
+    {
+        server_thread_scope scope(this);
+        bool initialized_seen = false;
+        std::string line;
+        bool too_long = false;
+
+        auto send_error = [&](const json& id, error_code code, const std::string& message) {
+            return sink->write_line(wire(response::create_error(id, code, message).to_json()));
+        };
+
+        while (running_ && !sink->has_failed() &&
+               read_stdio_line(in, line, max_request_body_size_, too_long)) {
+            if (!running_) {
+                break;
+            }
+            if (too_long) {
+                if (!send_error(nullptr, error_code::invalid_request,
+                                "Message exceeds maximum size")) {
+                    break;
+                }
+                continue;
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const auto too_deep = nesting_error(line);
+            if (!too_deep.empty()) {
+                if (!send_error(nullptr, error_code::invalid_request, too_deep)) {
+                    break;
+                }
+                continue;
+            }
+
+            json req_json;
+            try {
+                req_json = json::parse(line);
+            } catch (const std::exception& e) {
+                const std::string message =
+                    expose_error_details_ ? std::string("Parse error: ") + e.what() : "Parse error";
+                if (!send_error(nullptr, error_code::parse_error, message)) {
+                    break;
+                }
+                continue;
+            }
+
+            // Client JSON-RPC responses (e.g. to server-initiated ping) are ignored.
+            if (req_json.is_object() &&
+                req_json.contains("jsonrpc") && req_json["jsonrpc"].is_string() &&
+                req_json["jsonrpc"] == "2.0" &&
+                !req_json.contains("method") &&
+                req_json.contains("id") && is_strict_jsonrpc_id(req_json["id"]) &&
+                (req_json.contains("result") || req_json.contains("error"))) {
+                continue;
+            }
+
+            const bool has_id = req_json.is_object() && req_json.contains("id");
+            const bool valid_id = has_id && is_strict_jsonrpc_id(req_json["id"]);
+            const bool valid_envelope =
+                req_json.is_object() &&
+                req_json.contains("jsonrpc") && req_json["jsonrpc"].is_string() &&
+                req_json["jsonrpc"] == "2.0" &&
+                req_json.contains("method") && req_json["method"].is_string() &&
+                !req_json["method"].get<std::string>().empty() &&
+                (!has_id || valid_id) &&
+                (!req_json.contains("params") || req_json["params"].is_object());
+
+            if (!valid_envelope) {
+                if (!send_error(valid_id ? req_json["id"] : json(nullptr),
+                                error_code::invalid_request,
+                                "Invalid JSON-RPC request")) {
+                    break;
+                }
+                continue;
+            }
+
+            request req;
+            req.jsonrpc = "2.0";
+            req.id = has_id ? req_json["id"] : json(nullptr);
+            req.method = req_json["method"].get<std::string>();
+            if (req_json.contains("params")) {
+                req.params = req_json["params"];
+            }
+
+            touch_session(session_id, "stdio");
+
+            if (req.method == "initialize") {
+                if (req.is_notification()) {
+                    if (!send_error(nullptr, error_code::invalid_request,
+                                    "initialize must have an id")) {
+                        break;
+                    }
+                    continue;
+                }
+                if (initialized_seen) {
+                    if (!send_error(req.id, error_code::invalid_request,
+                                    "Session already initialized")) {
+                        break;
+                    }
+                    continue;
+                }
+                const json res = handle_initialize(req, session_id, "stdio");
+                if (!res.contains("error")) {
+                    initialized_seen = true;
+                }
+                if (!sink->write_line(wire(res))) {
+                    break;
+                }
+                continue;
+            }
+
+            // Built-in state mutations run synchronously so pipelined requests
+            // observe them immediately and cancellation interrupts running tools.
+            if (req.is_notification()) {
+                if (req.method == "notifications/initialized" ||
+                    req.method == "notifications/cancelled") {
+                    process_request(req, session_id, "stdio");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(pending_mutex);
+                    ++pending_tasks;
+                }
+                try {
+                    thread_pool_.enqueue([this, req = std::move(req), session_id,
+                                          &pending_mutex, &pending_cv, &pending_tasks]() {
+                        server_thread_scope worker_scope(this);
+                        struct task_guard {
+                            std::mutex& m;
+                            std::condition_variable& cv;
+                            size_t& count;
+                            ~task_guard() {
+                                std::lock_guard<std::mutex> lk(m);
+                                if (--count == 0) {
+                                    cv.notify_all();
+                                }
+                            }
+                        } guard{pending_mutex, pending_cv, pending_tasks};
+                        process_request(req, session_id, "stdio");
+                    });
+                } catch (const std::exception& e) {
+                    LOG_WARNING("Failed to enqueue stdio notification: ", e.what());
+                    std::lock_guard<std::mutex> lk(pending_mutex);
+                    if (--pending_tasks == 0) {
+                        pending_cv.notify_all();
+                    }
+                }
+                continue;
+            }
+
+            const std::string rid = req.id.dump();
+            if (req.method == "ping" ||
+                req.method == "logging/setLevel" ||
+                req.method == "resources/subscribe" ||
+                req.method == "resources/unsubscribe") {
+                bool duplicate_id = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const auto session = in_flight_requests_.find(session_id);
+                    duplicate_id = session != in_flight_requests_.end() &&
+                                   session->second.count(rid) != 0;
+                }
+                if (duplicate_id) {
+                    if (!send_error(req.id, error_code::invalid_request, "Duplicate request id")) {
+                        break;
+                    }
+                    continue;
+                }
+                const json res = process_request(req, session_id, "stdio");
+                if (!res.is_null() && !sink->write_line(wire(res))) {
+                    break;
+                }
+                continue;
+            }
+
+            if (!is_session_initialized(session_id)) {
+                if (!send_error(req.id, error_code::invalid_request, "Session not initialized")) {
+                    break;
+                }
+                continue;
+            }
+
+            // Dispatch requests on the pool so concurrent calls and
+            // notifications/cancelled are never blocked by a slow handler.
+            bool duplicate_id = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!running_ || session_dispatchers_.count(session_id) == 0) {
+                    break;
+                }
+                auto& session_in_flight = in_flight_requests_[session_id];
+                if (session_in_flight.count(rid) != 0) {
+                    duplicate_id = true;
+                } else {
+                    session_in_flight.emplace(rid, false);
+                }
+            }
+            if (duplicate_id) {
+                if (!send_error(req.id, error_code::invalid_request, "Duplicate request id")) {
+                    break;
+                }
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(pending_mutex);
+                ++pending_tasks;
+            }
+            const json req_id = req.id;
+            try {
+                thread_pool_.enqueue([this, req = std::move(req), session_id, rid, sink,
+                                      &pending_mutex, &pending_cv, &pending_tasks,
+                                      &erase_in_flight]() {
+                    server_thread_scope worker_scope(this);
+                    struct task_guard {
+                        const std::string& rid;
+                        decltype(erase_in_flight)& clear_id;
+                        std::mutex& m;
+                        std::condition_variable& cv;
+                        size_t& count;
+                        ~task_guard() {
+                            clear_id(rid);
+                            std::lock_guard<std::mutex> lk(m);
+                            if (--count == 0) {
+                                cv.notify_all();
+                            }
+                        }
+                    } guard{rid, erase_in_flight, pending_mutex, pending_cv, pending_tasks};
+
+                    const json res = process_request(req, session_id, "stdio");
+                    if (!res.is_null()) {
+                        sink->write_line(wire(res));
+                    }
+                });
+            } catch (const std::exception& e) {
+                LOG_WARNING("Failed to enqueue stdio request: ", e.what());
+                erase_in_flight(rid);
+                {
+                    std::lock_guard<std::mutex> lk(pending_mutex);
+                    if (--pending_tasks == 0) {
+                        pending_cv.notify_all();
+                    }
+                }
+                if (!send_error(req_id, error_code::internal_error, "Server busy")) {
+                    break;
+                }
+            }
+        }
+
+        // If stdout broke, cancel running handlers before waiting for them;
+        // on normal EOF, let already-accepted pipelined requests finish first.
+        if (sink->has_failed()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
+        }
+        wait_pending();
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
+            if (stdio_session_id_ == session_id) {
+                stdio_session_id_.clear();
+                stdio_sink_.reset();
+            }
+        }
+        close_session(session_id);
+        sink->detach();
+    }
+
+    // Wait for any shutdown started from a handler or another thread before
+    // returning, so the caller can safely destroy `out` and `this`.
+    std::unique_lock<std::mutex> stop_lock(stop_mutex_);
+    while (true) {
+        stop_cv_.wait(stop_lock, [this] { return !stop_in_progress_; });
+        if (!deferred_stop_thread_.joinable()) {
+            break;
+        }
+        std::thread finished = std::move(deferred_stop_thread_);
+        stop_lock.unlock();
+        finished.join();
+        stop_lock.lock();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = false;
+    }
+    started_ = false;
+    stdio_active_ = false;
 }
 
 void server::stop() {
@@ -1542,6 +1979,7 @@ bool server::unregister_prompt(const std::string& name) {
 
 void server::notify_list_changed(const std::string& kind) {
     std::vector<std::shared_ptr<event_dispatcher>> targets;
+    std::shared_ptr<stdio_sink> stdio_target;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!running_ || !capabilities_.is_object()) {
@@ -1558,35 +1996,54 @@ void server::notify_list_changed(const std::string& kind) {
         for (const auto& [session_id, dispatcher] : session_dispatchers_) {
             const auto initialized = session_initialized_.find(session_id);
             if (initialized != session_initialized_.end() && initialized->second) {
-                targets.push_back(dispatcher);
+                if (session_id == stdio_session_id_ && stdio_sink_) {
+                    stdio_target = stdio_sink_;
+                } else {
+                    targets.push_back(dispatcher);
+                }
             }
         }
     }
-    const std::string event =
-        sse_message(request::create_notification(kind + "/list_changed").to_json());
-    for (const auto& dispatcher : targets) {
-        // Never dropped for a full queue: the client would keep a stale list.
-        // There are three kinds and each is queued once, so this stays bounded.
-        dispatcher->send_event_once(event, true);
+    const json notif = request::create_notification(kind + "/list_changed").to_json();
+    if (stdio_target) {
+        stdio_target->write_line(wire(notif));
+    }
+    if (!targets.empty()) {
+        const std::string event = sse_message(notif);
+        for (const auto& dispatcher : targets) {
+            // Never dropped for a full queue: the client would keep a stale list.
+            // There are three kinds and each is queued once, so this stays bounded.
+            dispatcher->send_event_once(event, true);
+        }
     }
 }
 
 void server::notify_resource_updated(const std::string& uri) {
     std::vector<std::shared_ptr<event_dispatcher>> targets;
+    std::shared_ptr<stdio_sink> stdio_target;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& [session_id, uris] : session_subscriptions_) {
             const auto dispatcher = session_dispatchers_.find(session_id);
             if (uris.count(uri) != 0 && dispatcher != session_dispatchers_.end()) {
-                targets.push_back(dispatcher->second);
+                if (session_id == stdio_session_id_ && stdio_sink_) {
+                    stdio_target = stdio_sink_;
+                } else {
+                    targets.push_back(dispatcher->second);
+                }
             }
         }
     }
-    const std::string event =
-        sse_message(request::create_notification("resources/updated", {{"uri", uri}}).to_json());
-    for (const auto& dispatcher : targets) {
-        if (!dispatcher->send_event_once(event)) {
-            LOG_WARNING("Dropped a resources/updated notification: ", uri);
+    const json notif = request::create_notification("resources/updated", {{"uri", uri}}).to_json();
+    if (stdio_target) {
+        stdio_target->write_line(wire(notif));
+    }
+    if (!targets.empty()) {
+        const std::string event = sse_message(notif);
+        for (const auto& dispatcher : targets) {
+            if (!dispatcher->send_event_once(event)) {
+                LOG_WARNING("Dropped a resources/updated notification: ", uri);
+            }
         }
     }
 }
@@ -2536,7 +2993,7 @@ json server::process_request(const request& req,
             const std::string rid = req.id.dump();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                in_flight_requests_[session_id][rid] = false;
+                in_flight_requests_[session_id].emplace(rid, false);
             }
             struct in_flight_guard {
                 server& self;
@@ -2726,16 +3183,29 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
         return;
     }
 
+    // Route stdio sessions directly to their newline-delimited writer.
+    std::shared_ptr<stdio_sink> stdio_target;
     // Get session dispatcher
     std::shared_ptr<event_dispatcher> dispatcher;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = session_dispatchers_.find(session_id);
-        if (it == session_dispatchers_.end()) {
-            LOG_ERROR("Session not found: ", session_id);
-            return;
+        if (session_id == stdio_session_id_ && stdio_sink_) {
+            stdio_target = stdio_sink_;
+        } else {
+            auto it = session_dispatchers_.find(session_id);
+            if (it == session_dispatchers_.end()) {
+                LOG_ERROR("Session not found: ", session_id);
+                return;
+            }
+            dispatcher = it->second;
         }
-        dispatcher = it->second;
+    }
+
+    if (stdio_target) {
+        if (!stdio_target->write_line(wire(message))) {
+            LOG_ERROR("Failed to write stdio message to session: ", session_id);
+        }
+        return;
     }
     
     // Confirm dispatcher is still valid
