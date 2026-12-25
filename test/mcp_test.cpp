@@ -779,10 +779,10 @@ TEST(Authentication, DetailedHandlerReturnsScopeChallenge) {
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 403);
     const auto challenge = response->get_header_value("WWW-Authenticate");
-    EXPECT_NE(challenge.find("error=\"insufficient_scope\""), std::string::npos);
-    EXPECT_NE(challenge.find("scope=\"files:read\""), std::string::npos);
-    EXPECT_NE(challenge.find("resource_metadata=\"https://mcp.example.com/"),
-              std::string::npos);
+    EXPECT_EQ(0u, challenge.find("Bearer error=\"insufficient_scope\", scope=\"files:read\", "
+                                 "resource_metadata=\"https://mcp.example.com/")) << challenge;
+    EXPECT_NE(std::string::npos,
+              response->get_header_value("Access-Control-Expose-Headers").find("WWW-Authenticate"));
 
     srv.stop();
 }
@@ -1141,26 +1141,23 @@ TEST_F(ServerTest, NestingWithinTheLimitIsAccepted) {
     EXPECT_EQ(res["_body"]["result"]["content"][0]["text"], "hello");
 }
 
-TEST_F(ServerTest, ToolCallUnknownReturnsToolError) {
+TEST_F(ServerTest, ToolCallUnknownIsAProtocolError) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
                 {"params", {{"name", "nonexistent"}}}};
     auto res = mcp_post(*cli_, "/mcp", req, sid);
     ASSERT_EQ(res["_status"], 200);
-    ASSERT_TRUE(res["_body"].contains("result"));
-    EXPECT_FALSE(res["_body"].contains("error"));
-    EXPECT_EQ(res["_body"]["result"]["isError"], true);
-    EXPECT_EQ(res["_body"]["result"]["content"][0]["type"], "text");
+    EXPECT_FALSE(res["_body"].contains("result"));
+    EXPECT_EQ(res["_body"]["error"]["code"], -32602);
 }
 
-TEST_F(ServerTest, ToolCallMissingNameReturnsToolError) {
+TEST_F(ServerTest, ToolCallMissingNameIsAProtocolError) {
     auto [sid, _] = mcp_initialize(*cli_);
     json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
                 {"params", json::object()}};
     auto res = mcp_post(*cli_, "/mcp", req, sid);
     ASSERT_EQ(res["_status"], 200);
-    ASSERT_TRUE(res["_body"].contains("result"));
-    EXPECT_EQ(res["_body"]["result"]["isError"], true);
+    EXPECT_EQ(res["_body"]["error"]["code"], -32602);
 }
 
 TEST_F(ServerTest, ToolCallBadJsonStringArgsReturnsToolError) {
@@ -2420,9 +2417,9 @@ TEST_F(ServerTest, EmptyToolAndPromptHandlersAreNotFound) {
         json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", method}, {"params", {{"name", name}}}};
         return mcp_post(*cli_, "/mcp", req, sid)["_body"];
     };
-    const auto tool_result = call("tools/call", "t")["result"];
-    EXPECT_TRUE(tool_result["isError"].get<bool>());
-    EXPECT_EQ("Tool not found: t", tool_result["content"][0]["text"]);
+    const auto tool_error = call("tools/call", "t")["error"];
+    EXPECT_EQ(-32602, tool_error["code"]);
+    EXPECT_EQ("Tool not found: t", tool_error["message"]);
     const auto prompt_error = call("prompts/get", "p")["error"];
     EXPECT_EQ(-32602, prompt_error["code"]);
     EXPECT_EQ("Prompt not found: p", prompt_error["message"]);
@@ -2573,7 +2570,7 @@ TEST_F(LiveRegistrationTest, UnregisterRemovesAndReports) {
     EXPECT_EQ(json::array(), call(sid, "prompts/list")["result"]["prompts"]);
     EXPECT_EQ(json::array(), call(sid, "resources/list")["result"]["resources"]);
     EXPECT_EQ(json::array(), call(sid, "resources/templates/list")["result"]["resourceTemplates"]);
-    EXPECT_TRUE(call(sid, "tools/call", {{"name", "echo"}})["result"]["isError"].get<bool>());
+    EXPECT_EQ(-32602, call(sid, "tools/call", {{"name", "echo"}})["error"]["code"]);
     EXPECT_EQ(-32602, call(sid, "resources/read", {{"uri", "test://items/1"}})["error"]["code"]);
 }
 
@@ -2830,7 +2827,7 @@ TEST_F(ToolResultTest, HandlerFormsAreToldApart) {
     EXPECT_EQ(text(sid + "!"), run()["content"]);
     for (int form = 0; form < 2; ++form) {
         form ? srv_->register_tool(t, result_tool_handler{}) : srv_->register_tool(t, nullptr);
-        EXPECT_EQ(text("Tool not found: f"), run()["content"]);
+        EXPECT_EQ("Tool not found: f", call(sid, "tools/call", {{"name", "f"}})["error"]["message"]);
     }
 }
 
@@ -2912,4 +2909,210 @@ TEST_F(ToolResultTest, ToolsRoundTripThroughTheList) {
     }
     // Only the name is required. A missing description used to throw.
     EXPECT_EQ("", tool::from_json({{"name", "n"}}).description);
+}
+
+class ServerCorrectnessTest : public LiveRegistrationTest {
+protected:
+    // Connects over the legacy transport and gives the session's message path.
+    // Everything the stream receives goes to received_.
+    std::string legacy_connect() {
+        reader_ = std::thread([this] {
+            stream_.Get("/sse", [this](const char* data, size_t n) {
+                std::lock_guard<std::mutex> lock(received_mutex_);
+                received_.append(data, n);
+                received_cv_.notify_all();
+                return true;
+            });
+        });
+        const auto text = wait_for_text("session_id=");
+        const auto start = text.find("/message");
+        return text.substr(start, text.find('\r', start) - start);
+    }
+    std::string wait_for_text(const std::string& part) {
+        std::unique_lock<std::mutex> lock(received_mutex_);
+        EXPECT_TRUE(received_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+            const auto at = received_.find(part);
+            return at != std::string::npos && received_.find("\r\n\r\n", at) != std::string::npos;
+        })) << part;
+        return received_;
+    }
+    int post(const std::string& path, const std::string& body) {
+        const auto res = cli_->Post(path, body, "application/json");
+        return res ? res->status : -1;
+    }
+    void TearDown() override {
+        stream_.stop();
+        if (reader_.joinable()) reader_.join();
+        LiveRegistrationTest::TearDown();
+    }
+
+    // The parameters a template takes from a URI, or null if it does not match.
+    json params_of(const std::string& uri_template, const std::string& uri) {
+        srv_->register_resource_template(uri_template, "t", "text/plain", "",
+            [](const std::string& uri, const std::map<std::string, std::string>& params, const std::string&) -> json {
+                return {{"uri", uri}, {"params", params}};
+            });
+        if (sid_.empty()) sid_ = mcp_initialize(*cli_).first;
+        const auto reply = call(sid_, "resources/read", {{"uri", uri}});
+        srv_->unregister_resource_template(uri_template);
+        return reply.contains("result") ? reply["result"]["contents"][0]["params"] : json();
+    }
+
+    std::string sid_;
+    httplib::Client stream_{"127.0.0.1", 0};
+    std::thread reader_;
+    std::string received_;
+    std::mutex received_mutex_;
+    std::condition_variable received_cv_;
+
+    void SetUp() override {
+        LiveRegistrationTest::SetUp();
+        stream_ = httplib::Client("127.0.0.1", port_);
+    }
+};
+
+TEST_F(ServerCorrectnessTest, TemplatesTakeTheRightValues) {
+    const auto p = [this](const char* t, const char* u) { return params_of(t, u); };
+    EXPECT_EQ(json({{"id", "foo.bar"}}), p("t://{id}.json", "t://foo.bar.json"));
+    EXPECT_EQ(json({{"id", "a"}, {"part", "b"}}), p("t://{id}/x/{part}", "t://a/x/b"));
+    EXPECT_EQ(json({{"a", "x"}, {"b", "y.z"}}), p("t://{a}.{b}", "t://x.y.z"));
+    EXPECT_EQ(json({{"path", "src/main.rs"}}), p("t:///{path}", "t:///src/main.rs"));
+    EXPECT_EQ(json({{"path", "src/main"}}), p("t:///{path}.rs", "t:///src/main.rs"));
+    EXPECT_EQ(json({{"dir", "a/b"}, {"name", "c"}}), p("t:///{+dir}/x/{name}", "t:///a/b/x/c"));
+    EXPECT_EQ(json({{"q", "a b/c%"}}), p("t://{q}", "t://a%20b%2Fc%25"));
+
+    EXPECT_EQ(json(), p("t://{id}/raw", "t://a/b/raw"));   // A '/' in the value.
+    EXPECT_EQ(json(), p("t://{a}-{b}", "t://x/y-z"));
+    EXPECT_EQ(json(), p("t://{id}/raw", "t:///raw"));      // An empty value.
+    EXPECT_EQ(json(), p("t://{id}", "t://"));
+    EXPECT_EQ(json(), p("t://{id}", "t://a%2"));           // Broken escapes, and a NUL.
+    EXPECT_EQ(json(), p("t://{id}", "t://a%zz"));
+    EXPECT_EQ(json(), p("t://{id}", "t://a%00"));
+    EXPECT_EQ(json(), p("t://{id}.json", "t://a.jsonx"));
+    EXPECT_EQ(json(), p("t://{id", "t://a"));
+}
+
+// Backtracking would take exponential time here.
+TEST_F(ServerCorrectnessTest, TemplateMatchingTimeIsBounded) {
+    std::string uri_template = "t://";
+    for (int i = 0; i < 12; ++i) uri_template += "{+v" + std::to_string(i) + "}a";
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(json(), params_of(uri_template + "b", "t://" + std::string(8000, 'a')));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+    EXPECT_EQ(json(), params_of("t://{id}", "t://" + std::string(9000, 'a'))); // Too long.
+}
+
+TEST_F(ServerCorrectnessTest, BinaryFilesAreSentAsBlobs) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::string path = ::testing::TempDir() + "mcp_blob_" + std::to_string(port_);
+    std::ofstream(path) << "";
+    srv_->register_resource("file://f", std::make_shared<file_resource>(path));
+    const auto read = [&, sid = sid](const std::string& bytes) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+        return call(sid, "resources/read", {{"uri", "file://f"}})["result"]["contents"][0];
+    };
+    for (const std::string text : {"", "plain\n", "h\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80"}) {
+        const auto got = read(text);
+        EXPECT_EQ(text, got["text"]);
+        EXPECT_FALSE(got.contains("blob"));
+    }
+    for (const std::string& bytes : {std::string("a\0b", 3), std::string("\x89PNG\xff"), std::string("\xC0\xAF"),
+                                     std::string("\xED\xA0\x80"), std::string("\xF4\x90\x80\x80"), std::string("\xE2\x82")}) {
+        const auto got = read(bytes);
+        EXPECT_FALSE(got.contains("text"));
+        EXPECT_EQ(bytes, base64::decode(got["blob"].get<std::string>()));
+    }
+    std::remove(path.c_str());
+}
+
+TEST_F(ServerCorrectnessTest, PromptArgumentsAreChecked) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    int calls = 0;
+    srv_->register_prompt({"p", "P", {{"must", "", true}, {"may", "", false}}},
+                          [&](const json&, const std::string&) -> json { ++calls; return {{"messages", json::array()}}; });
+    for (const json& bad : {json(), json::object(), json({{"may", "x"}}), json({{"must", 1}}), json("must"),
+                            json({"must"}), json({{"must", "x"}, {"other", nullptr}})}) {
+        EXPECT_EQ(-32602, call(sid, "prompts/get", {{"name", "p"}, {"arguments", bad}})["error"]["code"]) << bad;
+    }
+    EXPECT_EQ(0, calls);
+    EXPECT_TRUE(call(sid, "prompts/get", {{"name", "p"}, {"arguments", {{"must", "x"}, {"extra", "y"}}}}).contains("result"));
+
+    srv_->register_prompt({"none", "", {}}, [&](const json& args, const std::string&) -> json {
+        EXPECT_TRUE(args.is_object());
+        return {{"messages", json::array()}};
+    });
+    EXPECT_TRUE(call(sid, "prompts/get", {{"name", "none"}, {"arguments", nullptr}}).contains("result"));
+}
+
+TEST_F(ServerCorrectnessTest, InitializeNeedsAnId) {
+    json init = {{"jsonrpc", "2.0"}, {"method", "initialize"},
+                 {"params", {{"protocolVersion", MCP_VERSION}, {"capabilities", json::object()}}}};
+    const auto res = mcp_post(*cli_, "/mcp", init);
+    EXPECT_EQ(400, res["_status"]);
+    EXPECT_EQ(-32600, res["_body"]["error"]["code"]);
+}
+
+TEST(ServerCapabilities, AreAnObjectWhenTheHostSetsNone) {
+    for (const bool set_null : {false, true}) {
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = next_port();
+        server srv(conf);
+        if (set_null) srv.set_capabilities(nullptr);
+        ASSERT_TRUE(srv.start(false));
+        httplib::Client cli("127.0.0.1", conf.port);
+        EXPECT_EQ(json::object(), mcp_initialize(cli).second["result"]["capabilities"]);
+        srv.stop();
+    }
+}
+
+TEST_F(ServerCorrectnessTest, LegacyTransportKeepsItsVersionAndRefusesNonObjects) {
+    const auto path = legacy_connect();
+    for (const char* body : {"[]", "1", "\"x\"", "null"}) EXPECT_EQ(400, post(path, body)) << body;
+    json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
+                 {"params", {{"protocolVersion", "2024-11-05"}, {"capabilities", json::object()}}}};
+    EXPECT_EQ(202, post(path, init.dump()));
+    EXPECT_NE(std::string::npos, wait_for_text("protocolVersion").find(R"("protocolVersion":"2024-11-05")"));
+    // The session is usable as soon as this returns.
+    EXPECT_EQ(202, post(path, R"({"jsonrpc":"2.0","method":"notifications/initialized"})"));
+    EXPECT_EQ(202, post(path, R"({"jsonrpc":"2.0","id":"next","method":"tools/list"})"));
+    EXPECT_NE(std::string::npos, wait_for_text(R"("id":"next")").find(R"("tools":[)"));
+
+    // The newer transport never spoke it.
+    EXPECT_EQ(LATEST_MCP_VERSION, mcp_post(*cli_, "/mcp", init)["_body"]["result"]["protocolVersion"]);
+}
+
+// Anyone can name a session; only its owner may change what is known about it.
+TEST(Authentication, RefusedRequestsLeaveTheSessionAlone) {
+    AuthServer s([](const std::string& token, const std::string&) { return token == "good"; });
+    auto [sid, _] = mcp_initialize(*s.cli, "/mcp", {{"Authorization", "Bearer good"}});
+    ASSERT_FALSE(sid.empty());
+    const auto before = s.srv->get_sessions().at(0).last_seen_unix;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const httplib::Headers headers = {{"Mcp-Session-Id", sid}};
+    EXPECT_EQ(401, s.cli->Post("/mcp", headers, "{}", "application/json")->status);
+    EXPECT_EQ(401, s.cli->Get("/mcp", headers)->status);
+    EXPECT_EQ(401, s.cli->Delete("/mcp", headers)->status);
+    EXPECT_EQ(401, s.cli->Post("/message?session_id=" + sid, "{}", "application/json")->status);
+    EXPECT_EQ(before, s.srv->get_sessions().at(0).last_seen_unix);
+}
+
+// A client that does not read must not hold up those who send to it.
+TEST(EventDispatcher, KeepalivesAreWrittenWithoutTheLock) {
+    event_dispatcher dispatcher;
+    std::promise<void> writing, release;
+    httplib::DataSink sink;
+    sink.is_writable = [] { return true; };
+    sink.write = [&](const char*, size_t) {
+        writing.set_value();
+        release.get_future().wait_for(std::chrono::seconds(10));
+        return true;
+    };
+    auto stream = std::async(std::launch::async, [&] { return dispatcher.wait_event(&sink, std::chrono::milliseconds(1)); });
+    writing.get_future().wait();
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(dispatcher.send_event("x"));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+    release.set_value();
+    EXPECT_TRUE(stream.get());
 }

@@ -109,6 +109,8 @@ server.register_resource_template(
     });
 ```
 
+A `{name}` holds no `/`, except as the last variable of a template with no `/` right after it: `file:///{path}` matches nested files. `{+name}` can always hold one. Values are percent-decoded and come from the client, so `%2e%2e%2f` arrives as `../`: check them before using them as paths.
+
 ## Server Setup
 
 ```cpp
