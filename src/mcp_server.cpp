@@ -7,6 +7,8 @@
  */
 
 #include "mcp_server.h"
+#include <set>
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -106,6 +108,162 @@ static const std::array<const char*, 13> unsupported_keywords = {
     "propertyNames", "then", "unevaluatedProperties"
 };
 
+// Also unchecked, but they used to be ignored, so tools that work today have
+// them. Input schemas only get a warning; output schemas may not use them.
+static const std::array<const char*, 4> ignored_keywords = {
+    "additionalItems", "dependencies", "dependentRequired", "unevaluatedItems"
+};
+
+// std::regex recurses for every character in libstdc++, so a long string from a
+// client would overflow the stack and end the process. On Linux a nested pattern
+// did so between 4096 and 8192 bytes, and a simple one below 50000.
+constexpr size_t max_pattern_input_bytes = 2048;
+
+// Thrown for a value that cannot be checked. It is no answer, so "not", "anyOf"
+// and "oneOf" must not take it for a mismatch.
+struct unchecked_value : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// ---------------------------------------------------------------------------
+// Comparing JSON values as JSON Schema means it: 1 equals 1.0, and the order of
+// an object's keys does not matter. ordered_json's own operators get both
+// wrong, and also mix up large unsigned numbers with negative ones.
+// ---------------------------------------------------------------------------
+
+int compare_integer_to_double(bool negative, uint64_t bits, double d) {
+    // `bits` holds an int64_t if `negative`, otherwise the value itself.
+    if (std::isnan(d)) return 1; // Only a host can make one. It sorts first.
+    if (d >= 18446744073709551616.0) return -1; // 2^64
+    if (d < -9223372036854775808.0) return 1;   // -2^63
+    if (d >= 0) {
+        if (negative) return -1;
+        const auto whole = static_cast<uint64_t>(d);
+        if (bits != whole) return bits < whole ? -1 : 1;
+        return static_cast<double>(whole) < d ? -1 : 0;
+    }
+    if (!negative) return 1;
+    const auto value = static_cast<int64_t>(bits);
+    const auto whole = static_cast<int64_t>(d); // Rounds towards zero.
+    if (value != whole) return value < whole ? -1 : 1;
+    return static_cast<double>(whole) > d ? 1 : 0;
+}
+
+// Exact, whatever types the numbers are stored as. Negative, zero or positive.
+int compare_numbers(const mcp::json& a, const mcp::json& b) {
+    if (a.is_number_float() && b.is_number_float()) {
+        const double x = a.get<double>(), y = b.get<double>();
+        if (std::isnan(x) || std::isnan(y)) return static_cast<int>(std::isnan(y)) - static_cast<int>(std::isnan(x));
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (a.is_number_float()) {
+        return -compare_numbers(b, a);
+    }
+    const auto is_negative = [](const mcp::json& n) { return !n.is_number_unsigned() && n.get<int64_t>() < 0; };
+    const bool a_negative = is_negative(a);
+    const auto a_bits = a.get<uint64_t>();
+    if (b.is_number_float()) {
+        return compare_integer_to_double(a_negative, a_bits, b.get<double>());
+    }
+    if (a_negative != is_negative(b)) {
+        return a_negative ? -1 : 1;
+    }
+    const auto b_bits = b.get<uint64_t>(); // Two negative numbers keep their order as bits.
+    return a_bits < b_bits ? -1 : a_bits > b_bits ? 1 : 0;
+}
+
+// A strict total order over all values, so that it is safe to sort with.
+int compare_values(const mcp::json& a, const mcp::json& b) {
+    if (a.is_number() && b.is_number()) {
+        return compare_numbers(a, b);
+    }
+    // The three ways to store a number count as one type.
+    const auto rank = [](const mcp::json& v) {
+        return static_cast<int>(v.is_number() ? mcp::json::value_t::number_integer : v.type());
+    };
+    if (rank(a) != rank(b)) {
+        return rank(a) < rank(b) ? -1 : 1;
+    }
+    if (a.is_boolean()) {
+        return static_cast<int>(a.get<bool>()) - static_cast<int>(b.get<bool>());
+    }
+    if (a.is_string()) {
+        return a.get_ref<const std::string&>().compare(b.get_ref<const std::string&>());
+    }
+    if (a.size() != b.size()) {
+        return a.size() < b.size() ? -1 : 1;
+    }
+    if (a.is_array()) {
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (const int order = compare_values(a[i], b[i])) return order;
+        }
+        return 0;
+    }
+    if (a.is_object()) {
+        using member = std::pair<const std::string*, const mcp::json*>;
+        const auto sorted = [](const mcp::json& object) {
+            std::vector<member> members;
+            for (auto it = object.begin(); it != object.end(); ++it) {
+                members.emplace_back(&it.key(), &it.value());
+            }
+            std::sort(members.begin(), members.end(),
+                      [](const member& x, const member& y) { return *x.first < *y.first; });
+            return members;
+        };
+        const auto x = sorted(a), y = sorted(b);
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (const int order = x[i].first->compare(*y[i].first)) return order;
+            if (const int order = compare_values(*x[i].second, *y[i].second)) return order;
+        }
+    }
+    return 0;
+}
+
+bool has_duplicates(const mcp::json& array) {
+    std::vector<const mcp::json*> items;
+    items.reserve(array.size());
+    for (const auto& item : array) items.push_back(&item);
+    std::sort(items.begin(), items.end(),
+              [](const mcp::json* a, const mcp::json* b) { return compare_values(*a, *b) < 0; });
+    return std::adjacent_find(items.begin(), items.end(), [](const mcp::json* a, const mcp::json* b) {
+               return compare_values(*a, *b) == 0;
+           }) != items.end();
+}
+
+// 1.0 is an integer too. Only up to the range of int64_t, because handlers
+// read integers as such.
+bool is_integral_double(const mcp::json& value) {
+    if (!value.is_number_float()) return false;
+    const double d = value.get<double>();
+    return d >= -9223372036854775808.0 && d < 9223372036854775808.0 && std::trunc(d) == d;
+}
+
+mcp::json as_integer(const mcp::json& value) {
+    return is_integral_double(value) ? mcp::json(static_cast<int64_t>(value.get<double>())) : value;
+}
+
+bool is_valid_divisor(const mcp::json& divisor) {
+    return divisor.is_number() && divisor.get<double>() > 0 && std::isfinite(divisor.get<double>());
+}
+
+bool is_multiple_of(const mcp::json& value, const mcp::json& divisor) {
+    const auto n = as_integer(value), d = as_integer(divisor);
+    if (!n.is_number_float() && !d.is_number_float()) {
+        const auto bits = n.get<uint64_t>();
+        const bool negative = !n.is_number_unsigned() && n.get<int64_t>() < 0;
+        return (negative ? 0 - bits : bits) % d.get<uint64_t>() == 0;
+    }
+    const double x = n.get<double>(), y = d.get<double>();
+    const double quotient = x / y;
+    if (!std::isfinite(quotient)) {
+        return std::fmod(x, y) == 0;
+    }
+    // Decimal fractions such as 0.01 are not exact in binary. Forgive rounding,
+    // but never as much as a real remainder.
+    const double tolerance = std::min(0.1, 4 * std::numeric_limits<double>::epsilon() * std::abs(quotient));
+    return std::abs(quotient - std::round(quotient)) <= tolerance;
+}
+
 size_t utf8_code_point_count(const std::string& value) {
     size_t count = 0;
     for (unsigned char c : value) {
@@ -122,7 +280,7 @@ bool schema_type_matches(const std::string& type, const mcp::json& value) {
     if (type == "string") return value.is_string();
     if (type == "number") return value.is_number();
     if (type == "integer") {
-        return value.is_number_integer() || value.is_number_unsigned();
+        return value.is_number_integer() || is_integral_double(value);
     }
     if (type == "boolean") return value.is_boolean();
     if (type == "null") return value.is_null();
@@ -314,7 +472,7 @@ bool validate_schema_type(const mcp::json& schema,
         }
     }
 
-    if (schema.contains("const") && value != schema["const"]) {
+    if (schema.contains("const") && compare_values(value, schema["const"]) != 0) {
         error = path + " must equal the schema's const value";
         return false;
     }
@@ -325,7 +483,7 @@ bool validate_schema_type(const mcp::json& schema,
         }
         bool matched = false;
         for (const auto& candidate : schema["enum"]) {
-            if (candidate == value) {
+            if (compare_values(candidate, value) == 0) {
                 matched = true;
                 break;
             }
@@ -385,13 +543,9 @@ bool validate_schema_type(const mcp::json& schema,
             return false;
         }
         if (schema.value("uniqueItems", false)) {
-            for (size_t i = 0; i < value.size(); ++i) {
-                for (size_t j = i + 1; j < value.size(); ++j) {
-                    if (value[i] == value[j]) {
-                        error = path + " must contain unique items";
-                        return false;
-                    }
-                }
+            if (has_duplicates(value)) {
+                error = path + " must contain unique items";
+                return false;
             }
         }
         if (schema.contains("items")) {
@@ -419,6 +573,9 @@ bool validate_schema_type(const mcp::json& schema,
                 error = path + " has invalid pattern schema";
                 return false;
             }
+            if (string_value.size() > max_pattern_input_bytes) {
+                throw unchecked_value(path + " is too long to check against its pattern");
+            }
             try {
                 const std::regex pattern(schema["pattern"].get<std::string>());
                 if (!std::regex_search(string_value, pattern)) {
@@ -434,31 +591,32 @@ bool validate_schema_type(const mcp::json& schema,
     }
 
     if (value.is_number()) {
-        const double number = value.get<double>();
-        if (schema.contains("minimum") && schema["minimum"].is_number() &&
-            number < schema["minimum"].get<double>()) {
-            error = path + " is below the minimum";
+        const auto within = [&](const char* keyword, auto accepts, const char* failure) {
+            const auto bound = schema.find(keyword);
+            if (bound == schema.end()) return true;
+            if (!bound->is_number()) {
+                error = path + " has invalid " + keyword + " schema";
+                return false;
+            }
+            if (accepts(compare_numbers(value, *bound))) return true;
+            error = path + failure;
+            return false;
+        };
+        if (!within("minimum", [](int order) { return order >= 0; }, " is below the minimum") ||
+            !within("maximum", [](int order) { return order <= 0; }, " is above the maximum") ||
+            !within("exclusiveMinimum", [](int order) { return order > 0; },
+                    " must be greater than the exclusive minimum") ||
+            !within("exclusiveMaximum", [](int order) { return order < 0; },
+                    " must be less than the exclusive maximum")) {
             return false;
         }
-        if (schema.contains("maximum") && schema["maximum"].is_number() &&
-            number > schema["maximum"].get<double>()) {
-            error = path + " is above the maximum";
-            return false;
-        }
-        if (schema.contains("exclusiveMinimum") && schema["exclusiveMinimum"].is_number() &&
-            number <= schema["exclusiveMinimum"].get<double>()) {
-            error = path + " must be greater than the exclusive minimum";
-            return false;
-        }
-        if (schema.contains("exclusiveMaximum") && schema["exclusiveMaximum"].is_number() &&
-            number >= schema["exclusiveMaximum"].get<double>()) {
-            error = path + " must be less than the exclusive maximum";
-            return false;
-        }
-        if (schema.contains("multipleOf") && schema["multipleOf"].is_number()) {
-            const double divisor = schema["multipleOf"].get<double>();
-            if (divisor <= 0.0 ||
-                std::abs(std::remainder(number, divisor)) > 1e-9 * std::max(1.0, std::abs(number))) {
+        const auto divisor = schema.find("multipleOf");
+        if (divisor != schema.end()) {
+            if (!is_valid_divisor(*divisor)) {
+                error = path + " has invalid multipleOf schema";
+                return false;
+            }
+            if (!is_multiple_of(value, *divisor)) {
                 error = path + " must be a multiple of the configured value";
                 return false;
             }
@@ -477,7 +635,7 @@ int64_t unix_now() {
 
 // Finds what makes a schema unusable whatever the value: subschemas that are not
 // schemas, and keywords that validate_schema_type() refuses.
-bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error);
+bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error, bool strict = true);
 
 // Finds a keyword whose own value is malformed, or returns null.
 const char* malformed_keyword(const mcp::json& schema) {
@@ -512,6 +670,10 @@ const char* malformed_keyword(const mcp::json& schema) {
                 return bound >= 0 && std::trunc(bound) == bound;
             })) return keyword;
     }
+    for (const char* keyword : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}) {
+        if (!usable(keyword, [](const mcp::json& v) { return v.is_number(); })) return keyword;
+    }
+    if (!usable("multipleOf", is_valid_divisor)) return "multipleOf";
     if (!usable("pattern", [](const mcp::json& v) {
             if (!v.is_string()) return false;
             try {
@@ -524,7 +686,9 @@ const char* malformed_keyword(const mcp::json& schema) {
     return nullptr;
 }
 
-bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error) {
+// Checks a schema and everything in it. With `strict` false, the keywords that
+// were always ignored are let through.
+bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error, bool strict) {
     if (schema.is_boolean()) {
         return true;
     }
@@ -538,13 +702,19 @@ bool schema_is_supported(const mcp::json& schema, const std::string& path, std::
             return false;
         }
     }
+    for (const char* keyword : ignored_keywords) {
+        if (strict && schema.contains(keyword)) {
+            error = path + " uses unsupported JSON Schema keyword '" + keyword + "'";
+            return false;
+        }
+    }
     if (const char* keyword = malformed_keyword(schema)) {
         error = path + " has invalid " + keyword + " schema";
         return false;
     }
     for (const char* keyword : {"items", "additionalProperties", "not"}) {
         if (schema.contains(keyword) &&
-            !schema_is_supported(schema[keyword], path + "." + keyword, error)) {
+            !schema_is_supported(schema[keyword], path + "." + keyword, error, strict)) {
             return false;
         }
     }
@@ -553,12 +723,95 @@ bool schema_is_supported(const mcp::json& schema, const std::string& path, std::
             continue;
         }
         for (const auto& [key, subschema] : schema[keyword].items()) {
-            if (!schema_is_supported(subschema, path + "." + keyword + "." + key, error)) {
+            if (!schema_is_supported(subschema, path + "." + keyword + "." + key, error, strict)) {
                 return false;
             }
         }
     }
     return true;
+}
+
+// Finds what an input schema's check would get wrong rather than refuse. A bad
+// subschema normally fails the values that reach it, but "not", "anyOf" and
+// "oneOf" take that failure for an answer: "not" would accept everything.
+// Also collects the keywords that are ignored.
+std::string unsafe_in_combinators(const mcp::json& schema, const std::string& path, std::set<std::string>& ignored) {
+    if (!schema.is_object()) {
+        return {};
+    }
+    for (const char* keyword : ignored_keywords) {
+        if (schema.contains(keyword)) ignored.insert(keyword);
+    }
+    std::string error;
+    for (const char* keyword : {"not", "anyOf", "oneOf"}) {
+        const auto it = schema.find(keyword);
+        if (it == schema.end()) continue;
+        if (it->is_array()) {
+            for (const auto& subschema : *it) {
+                if (!schema_is_supported(subschema, path + "." + keyword, error, false)) return error;
+            }
+        } else if (!schema_is_supported(*it, path + "." + keyword, error, false)) {
+            return error;
+        }
+    }
+    for (const char* keyword : {"items", "additionalProperties", "not"}) {
+        const auto it = schema.find(keyword);
+        if (it == schema.end()) continue;
+        error = unsafe_in_combinators(*it, path + "." + keyword, ignored);
+        if (!error.empty()) return error;
+    }
+    for (const char* keyword : {"properties", "allOf", "anyOf", "oneOf"}) {
+        const auto it = schema.find(keyword);
+        if (it == schema.end() || !it->is_structured()) continue;
+        for (const auto& subschema : *it) {
+            error = unsafe_in_combinators(subschema, path + "." + keyword, ignored);
+            if (!error.empty()) return error;
+        }
+    }
+    return {};
+}
+
+// Gives handlers a real integer where the schema asks for one and the client
+// sent, say, 5.0. The value has passed the schema.
+void convert_integers(const mcp::json& schema, mcp::json& value) {
+    if (!schema.is_object()) {
+        return;
+    }
+    const auto type = schema.find("type");
+    const auto lists = [&](const char* name) {
+        return type->is_array() && std::find(type->begin(), type->end(), name) != type->end();
+    };
+    if (type != schema.end() && (*type == "integer" || (lists("integer") && !lists("number")))) {
+        value = as_integer(value);
+    }
+    const auto all = schema.find("allOf");
+    if (all != schema.end()) {
+        for (const auto& subschema : *all) convert_integers(subschema, value);
+    }
+    if (value.is_array() && schema.contains("items")) {
+        for (auto& item : value) convert_integers(schema["items"], item);
+    }
+    if (!value.is_object()) {
+        return;
+    }
+    const auto properties = schema.find("properties");
+    const auto additional = schema.find("additionalProperties");
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if (properties != schema.end() && properties->contains(it.key())) {
+            convert_integers((*properties)[it.key()], it.value());
+        } else if (additional != schema.end()) {
+            convert_integers(*additional, it.value());
+        }
+    }
+}
+
+bool validate_value(const mcp::json& schema, const mcp::json& value, const std::string& path, std::string& error) {
+    try {
+        return validate_schema_type(schema, value, path, error);
+    } catch (const unchecked_value& e) {
+        error = e.what();
+        return false;
+    }
 }
 
 // Why a handler's result may not be sent, or an empty string.
@@ -580,14 +833,14 @@ std::string tool_result_problem(const mcp::tool& tool, const mcp::tool_result& r
         return "the tool has an output schema but returned no structured_content";
     }
     std::string error;
-    validate_schema_type(tool.output_schema, structured, "structuredContent", error);
+    validate_value(tool.output_schema, structured, "structuredContent", error);
     return error;
 }
 
 bool validate_tool_arguments(const mcp::json& schema,
                              const mcp::json& args,
                              std::string& error) {
-    return validate_schema_type(schema, args, "arguments", error);
+    return validate_value(schema, args, "arguments", error);
 }
 
 // Marks threads that run on a server's behalf: its HTTP and legacy pool
@@ -1300,12 +1553,16 @@ void server::install_tool_methods() {
         }
 
         std::string validation_error;
+        if (!entry->schema_problem.empty()) {
+            return tool_error("Tool has an unusable input schema: " + entry->schema_problem);
+        }
         if (!validate_tool_arguments(entry->definition.parameters_schema, tool_args, validation_error)) {
             return tool_error("Invalid tool arguments: " + validation_error);
         }
 
         tool_result returned;
         try {
+            convert_integers(entry->definition.parameters_schema, tool_args);
             returned = entry->handler(tool_args, ctx);
         } catch (const mcp_exception& e) {
             return tool_error(mcp_exception_message(e, expose_error_details_,
@@ -1485,8 +1742,17 @@ void server::add_tool(const tool& tool, result_tool_handler handler) {
                                 "Invalid output schema for tool " + tool.name + ": " + error);
         }
     }
+    // Not thrown: applications that have such a tool would no longer start.
+    std::set<std::string> ignored;
+    auto problem = unsafe_in_combinators(tool.parameters_schema, "arguments", ignored);
+    if (!problem.empty()) {
+        LOG_ERROR("Calls to tool ", tool.name, " will fail: ", problem);
+    }
+    for (const auto& keyword : ignored) {
+        LOG_WARNING("Tool ", tool.name, ": the input schema's '", keyword, "' is not checked");
+    }
     std::shared_ptr<const tool_entry> entry =
-        std::make_shared<const tool_entry>(tool_entry{tool, std::move(handler)});
+        std::make_shared<const tool_entry>(tool_entry{tool, std::move(handler), std::move(problem)});
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tools_[tool.name].swap(entry);
