@@ -16,7 +16,7 @@ namespace mcp {
 
 namespace {
 
-constexpr int max_failures = 5;
+constexpr int max_failures = 5; // The next one in a row is the last.
 constexpr std::chrono::milliseconds connect_limit{5000};
 
 // A stream may be silent for long, so requests' timeout is not for it. This only
@@ -96,7 +96,8 @@ void sse_client::set_auth_token(const std::string& token) {
 
 void sse_client::set_header(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    default_headers_[key] = value;
+    default_headers_.erase(key); // Whatever its case.
+    default_headers_.emplace(key, value);
 }
 
 void sse_client::set_timeout(int timeout_seconds) {
@@ -111,7 +112,7 @@ int sse_client::timeout_seconds() const {
 
 httplib::Headers sse_client::request_headers() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return httplib::Headers(default_headers_.begin(), default_headers_.end());
+    return default_headers_;
 }
 
 void sse_client::set_capabilities(const json& capabilities) {
@@ -449,7 +450,8 @@ void sse_client::handshake(const connection& to) {
         {"clientInfo", client_info}
     }));
     if (!is_usable_server_version(result)) {
-        throw std::runtime_error("Unsupported protocol version " + result["protocolVersion"].dump());
+        throw mcp_exception(error_code::internal_error,
+                            "Unsupported protocol version " + result["protocolVersion"].dump());
     }
     exchange(to, request::create_notification("initialized"));
 

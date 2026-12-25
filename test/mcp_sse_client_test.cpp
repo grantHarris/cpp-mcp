@@ -187,12 +187,14 @@ TEST(SseClientTransport, RefusedStreamFailsAtOnce) {
 TEST(SseClientTransport, AllHeadersAreSentOnBothConnections) {
     scripted_server server;
     sse_client client(server.url());
+    client.set_header("authorization", "old");
     client.set_auth_token("secret");
     client.set_header("X-One", "1");
     client.set_header("X-Two", "2");
     ASSERT_TRUE(client.initialize("Test", "1"));
     for (auto headers : {server.get(&scripted_server::stream_headers_), server.get(&scripted_server::post_headers_)}) {
         EXPECT_EQ("Bearer secret", headers.find("Authorization")->second);
+        EXPECT_EQ(1u, headers.count("Authorization"));
         EXPECT_EQ("1", headers.find("X-One")->second);
         EXPECT_EQ("2", headers.find("X-Two")->second);
         EXPECT_EQ(1u, headers.count("Accept"));
@@ -243,6 +245,17 @@ TEST(SseClientTransport, DroppedStreamFailsCallsAndTheNextOneGetsANewSession) {
                   std::vector<std::string>(log.end() - 3, log.end()));
         EXPECT_EQ(i, client.get_server_capabilities()["n"]);
     }
+}
+
+TEST(SseClientTransport, ReconnectingToAnUnknownVersionThrowsLikeOtherFailures) {
+    scripted_server server;
+    sse_client client(server.url());
+    sse::set_retry_delay(client, milliseconds(20));
+    ASSERT_TRUE(client.initialize("Test", "1"));
+    server.set([&] { server.version_ = "2999-01-01"; });
+    server.drop_stream();
+    while (server.get(&scripted_server::streams_) < 2) std::this_thread::sleep_for(milliseconds(1));
+    EXPECT_THROW(client.send_request("echo"), mcp_exception);
 }
 
 // Several calls that find a new session must initialize it once.

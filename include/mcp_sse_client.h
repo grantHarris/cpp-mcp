@@ -256,7 +256,7 @@ private:
     connection connection_;
     uint64_t initialized_generation_ = 0;
     bool stream_thread_done_ = true;
-    std::map<std::string, std::string> default_headers_;
+    httplib::Headers default_headers_;
     int timeout_seconds_ = 30;
     std::string client_name_;
     std::string client_version_;
