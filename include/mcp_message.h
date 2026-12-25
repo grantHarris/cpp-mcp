@@ -9,6 +9,7 @@
 #ifndef MCP_MESSAGE_H
 #define MCP_MESSAGE_H
 
+#include <atomic>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -43,6 +44,15 @@ inline bool is_supported_version(const std::string& version) {
     if (version.empty()) return false;
     const auto& v = supported_mcp_versions();
     return std::find(v.begin(), v.end(), version) != v.end();
+}
+
+// Whether a client can go on after this answer to its initialize request. It
+// takes 2024-11-05 too, which differs in nothing the clients use, and a server
+// that leaves the version out.
+inline bool is_usable_server_version(const json& initialize_result) {
+    const auto version = initialize_result.find("protocolVersion");
+    return version == initialize_result.end() || !version->is_string() ||
+           *version == "2024-11-05" || is_supported_version(version->get<std::string>());
 }
 
 // True when JSON text nests objects and arrays deeper than `limit` levels.
@@ -133,7 +143,8 @@ struct request {
         request req;
         req.jsonrpc = "2.0";
         req.id = nullptr;
-        req.method = "notifications/" + method;
+        const std::string prefix = "notifications/";
+        req.method = method.compare(0, prefix.size(), prefix) == 0 ? method : prefix + method;
         req.params = params;
         return req;
     }
@@ -173,7 +184,7 @@ struct request {
 private:
     // Generate a unique ID
     static json generate_id() {
-        static int next_id = 1;
+        static std::atomic<int> next_id{1};
         return next_id++;
     }
 };

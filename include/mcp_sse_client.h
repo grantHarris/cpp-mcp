@@ -13,11 +13,15 @@
 #include "mcp_message.h"
 #include "mcp_tool.h"
 #include "mcp_logger.h"
+#include "mcp_pending_calls.h"
 
 // Include the HTTP library
 #include "httplib.h"
 
+#include <chrono>
+#include <cstdint>
 #include <string>
+#include <thread>
 #include <map>
 #include <vector>
 #include <memory>
@@ -35,6 +39,10 @@ namespace mcp {
  * 
  * The client class provides functionality to connect to MCP servers,
  * initialize the connection, and send/receive JSON-RPC messages.
+ *
+ * When the connection drops, waiting calls fail and the client reconnects. The
+ * server then has a new session, which the client initializes before the next
+ * call. What the old session held, such as subscriptions, is gone.
  */
 class sse_client : public client {
 public:
@@ -173,75 +181,87 @@ public:
     bool is_running() const override;
 
 private:
+    friend struct sse_client_test_access;
+
+    // Where to POST for one session. Each connection is a new session.
+    struct connection {
+        std::string endpoint;
+        uint64_t generation = 0; // 0 while there is none
+    };
+
     // Initialize HTTP client
     void init_client(const std::string& scheme_host_port, bool validate_certificates, const std::string& ca_cert_path);
-    
-    // Open SSE connection
+
     void open_sse_connection();
-    
-    // Parse SSE data
-    bool parse_sse_data(const char* data, size_t length);
-    
-    // Close SSE connection
     void close_sse_connection();
-    
+    void close_locked();
+
+    // Holds the SSE stream open, reconnecting when it ends.
+    void stream_thread_func();
+
+    // One stream, from connecting to its end. Returns the HTTP status, or 0.
+    int run_stream();
+    void handle_event(const std::string& type, const std::string& data);
+
+    // The path on our own server that an endpoint event names, or empty. Only
+    // its path and query count: a server behind a proxy may not know the
+    // address that we use, and requests must not go to another host.
+    static std::string resolve_endpoint(const std::string& value, const std::string& sse_endpoint);
+
+    // Wait for a connection, and then also for it to be initialized.
+    connection wait_for_connection(std::chrono::milliseconds limit);
+    connection ready_connection();
+    void handshake(const connection& to);
+
+    // Send on a given connection, and for a request wait for the answer.
+    json exchange(const connection& to, const request& req);
+    void post(const connection& to, const std::string& body);
+
     // Send JSON-RPC request
     json send_jsonrpc(const request& req);
-    
-    // Server host and port
-    std::string host_;
-    int port_ = 8080;
-    
+
+    int timeout_seconds() const;
+    httplib::Headers request_headers() const;
+
     // scheme://host:port
     std::string scheme_host_port_;
-    
+
     // SSE endpoint
     std::string sse_endpoint_ = "/sse";
-    
-    // Message endpoint
-    std::string msg_endpoint_;
-    
-    // HTTP client
+
+    // For POSTs. post_mutex_ is held for each POST, not while its answer is
+    // awaited: that comes over the stream.
+    std::mutex post_mutex_;
     std::unique_ptr<httplib::Client> http_client_;
-    
-    // SSE HTTP client
+
+    // For the stream. Used by its thread, except for stop().
     std::unique_ptr<httplib::Client> sse_client_;
-    
-    // SSE thread
+
+    // Serializes opening and closing; guards sse_thread_
+    std::mutex lifecycle_mutex_;
     std::unique_ptr<std::thread> sse_thread_;
-    
-    // SSE running status
+    std::chrono::milliseconds retry_delay_{1000};
+
+    // True until the client is closed or gives up reconnecting
     std::atomic<bool> sse_running_{false};
-    
-    // Authentication token
-    std::string auth_token_;
-    
-    // Default request headers
-    std::map<std::string, std::string> default_headers_;
-    
-    // Timeout (seconds)
-    int timeout_seconds_ = 30;
-    
-    // Client capabilities
-    json capabilities_;
-    
-    // Server capabilities
-    json server_capabilities_;
-    
-    // Mutex
+
+    // One thread at a time initializes a session
+    std::mutex init_mutex_;
+
+    pending_calls pending_;
+
+    // Guards everything below
     mutable std::mutex mutex_;
-    
-    // Condition variable, used to wait for message endpoint setting
-    std::condition_variable endpoint_cv_;
-    
-    // Request ID to Promise mapping, used for asynchronous waiting for responses
-    std::map<json, std::promise<json>> pending_requests_;
-    
-    // Response processing mutex
-    std::mutex response_mutex_;
-    
-    // Response condition variable
-    std::condition_variable response_cv_;
+    std::condition_variable state_cv_;
+    connection connection_;
+    uint64_t initialized_generation_ = 0;
+    bool stream_thread_done_ = true;
+    httplib::Headers default_headers_;
+    int timeout_seconds_ = 30;
+    std::string client_name_;
+    std::string client_version_;
+    json capabilities_ = json::object();
+    json server_capabilities_;
 };
 
 } // namespace mcp

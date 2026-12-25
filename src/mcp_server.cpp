@@ -1264,7 +1264,7 @@ void server::set_server_info(const std::string& name, const std::string& version
 
 void server::set_capabilities(const json& capabilities) {
     std::lock_guard<std::mutex> lock(mutex_);
-    capabilities_ = capabilities;
+    capabilities_ = capabilities.is_null() ? json::object() : capabilities;
     // An advertised feature must answer even while nothing is registered yet:
     // "Method not found" would tell the client that it does not exist.
     if (capabilities_.is_object()) {
@@ -1300,35 +1300,109 @@ void server::register_notification(const std::string& method, notification_handl
 
 // Simple URI template matching: extracts {param} segments from a template.
 // e.g. "myapp://items/{id}" matches "myapp://items/abc" with params["id"]="abc"
+static bool percent_decode(const std::string& text, std::string& decoded) {
+    const auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    decoded.clear();
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '%') {
+            decoded += text[i];
+            continue;
+        }
+        const int high = i + 2 < text.size() ? digit(text[i + 1]) : -1;
+        const int low = i + 2 < text.size() ? digit(text[i + 2]) : -1;
+        if (high < 0 || low < 0 || high + low == 0) {
+            return false; // A broken escape, or a NUL, which would cut a C string short.
+        }
+        decoded += static_cast<char>(high * 16 + low);
+        i += 2;
+    }
+    return true;
+}
+
+// Matches a URI against a template with {name} and {+name} variables, and
+// percent-decodes their values. A value is never empty. It holds no '/', unless
+// it is a {+name} or the last variable with no '/' right after it, so that
+// "file:///{path}" finds nested files. Earlier variables take as little as they
+// can. The time is linear in the URI for each part of the template.
 static bool match_uri_template(const std::string& tmpl,
                                const std::string& uri,
                                std::map<std::string, std::string>& params)
 {
+    constexpr size_t max_uri_bytes = 8192;
     params.clear();
-    size_t ti = 0, ui = 0;
-    while (ti < tmpl.size() && ui < uri.size()) {
-        if (tmpl[ti] == '{') {
-            size_t end = tmpl.find('}', ti);
-            if (end == std::string::npos) return false;
-            std::string key = tmpl.substr(ti + 1, end - ti - 1);
-            ti = end + 1;
-            // Consume URI chars until we hit the next literal from the template (or end)
-            size_t val_end;
-            if (ti < tmpl.size()) {
-                val_end = uri.find(tmpl[ti], ui);
-                if (val_end == std::string::npos) return false;
-            } else {
-                val_end = uri.size();
+    if (uri.size() > max_uri_bytes) {
+        return false;
+    }
+
+    struct part {
+        std::string text; // A literal, or a variable's name.
+        bool variable;
+        bool spans_slash;
+    };
+    std::vector<part> parts;
+    for (size_t at = 0; at < tmpl.size();) {
+        if (tmpl[at] != '{') {
+            const size_t end = std::min(tmpl.find('{', at), tmpl.size());
+            parts.push_back({tmpl.substr(at, end - at), false, false});
+            at = end;
+            continue;
+        }
+        const size_t end = tmpl.find('}', at);
+        if (end == std::string::npos) {
+            return false;
+        }
+        const bool reserved = tmpl[at + 1] == '+';
+        const bool last = tmpl.find('{', end) == std::string::npos;
+        const bool before_slash = end + 1 < tmpl.size() && tmpl[end + 1] == '/';
+        const size_t name = at + (reserved ? 2 : 1);
+        parts.push_back({tmpl.substr(name, end - name), true, reserved || (last && !before_slash)});
+        at = end + 1;
+    }
+
+    // matches[p][i]: parts p and later match the URI from i on.
+    const size_t size = uri.size();
+    std::vector<std::vector<char>> matches(parts.size() + 1, std::vector<char>(size + 1, 0));
+    matches[parts.size()][size] = 1;
+    for (size_t p = parts.size(); p-- > 0;) {
+        const auto& after = matches[p + 1];
+        auto& here = matches[p];
+        if (!parts[p].variable) {
+            const auto& literal = parts[p].text;
+            for (size_t i = 0; i + literal.size() <= size; ++i) {
+                here[i] = after[i + literal.size()] && uri.compare(i, literal.size(), literal) == 0;
             }
-            params[key] = uri.substr(ui, val_end - ui);
-            ui = val_end;
-        } else {
-            if (tmpl[ti] != uri[ui]) return false;
-            ++ti;
-            ++ui;
+            continue;
+        }
+        bool can_end = false; // Whether the value can start at i and end later.
+        for (size_t i = size; i-- > 0;) {
+            can_end = (can_end || after[i + 1]) && (parts[p].spans_slash || uri[i] != '/');
+            here[i] = can_end;
         }
     }
-    return ti == tmpl.size() && ui == uri.size();
+    if (!matches[0][0]) {
+        return false;
+    }
+
+    size_t at = 0;
+    for (size_t p = 0; p < parts.size(); ++p) {
+        if (!parts[p].variable) {
+            at += parts[p].text.size();
+            continue;
+        }
+        size_t end = at + 1;
+        while (!matches[p + 1][end]) ++end;
+        if (!percent_decode(uri.substr(at, end - at), params[parts[p].text])) {
+            params.clear();
+            return false;
+        }
+        at = end;
+    }
+    return true;
 }
 
 // One page of a list, in key order. The cursor is the last key already sent, so
@@ -1387,6 +1461,7 @@ void server::install_resource_methods() {
         std::shared_ptr<resource> found;
         std::shared_ptr<const resource_template_entry> matched;
         std::map<std::string, std::string> uri_params;
+        std::vector<std::shared_ptr<const resource_template_entry>> templates;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // Static resources come before templates.
@@ -1394,12 +1469,16 @@ void server::install_resource_methods() {
             if (it != resources_.end()) {
                 found = it->second;
             } else {
-                for (const auto& [id, tmpl] : resource_templates_) {
-                    if (match_uri_template(tmpl->uri_template, uri, uri_params)) {
-                        matched = tmpl;
-                        break;
-                    }
+                for (const auto& entry : resource_templates_) {
+                    templates.push_back(entry.second);
                 }
+            }
+        }
+        // Not under the lock: the client chose the URI, and everyone would wait.
+        for (const auto& tmpl : templates) {
+            if (match_uri_template(tmpl->uri_template, uri, uri_params)) {
+                matched = tmpl;
+                break;
             }
         }
         if (!found && !matched) {
@@ -1511,6 +1590,7 @@ void server::install_tool_methods() {
         // Spec 2025-11-25 (SEP-1303): tool input-validation failures are
         // returned as CallToolResult{ isError: true, ... }, not as
         // JSON-RPC -32602 protocol errors, so the model can self-correct.
+        // An unknown tool is a protocol error.
         auto tool_error = [](const std::string& msg) {
             return json{
                 {"isError", true},
@@ -1520,11 +1600,8 @@ void server::install_tool_methods() {
             };
         };
 
-        if (!params.contains("name") || !params["name"].is_string()) {
-            return tool_error("Missing or invalid 'name' parameter");
-        }
 
-        std::string tool_name = params["name"];
+        std::string tool_name = required_string(params, "name");
         std::shared_ptr<const tool_entry> entry;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1538,7 +1615,7 @@ void server::install_tool_methods() {
             }
         }
         if (!entry) {
-            return tool_error("Tool not found: " + tool_name);
+            throw mcp_exception(error_code::invalid_params, "Tool not found: " + tool_name);
         }
 
         json tool_args = params.contains("arguments") ? params["arguments"] : json::object();
@@ -1641,7 +1718,23 @@ void server::install_prompt_methods() {
             throw mcp_exception(error_code::invalid_params, "Prompt not found: " + prompt_name);
         }
 
-        json arguments = params.contains("arguments") ? params["arguments"] : json::object();
+        json arguments = params.value("arguments", json());
+        if (arguments.is_null()) {
+            arguments = json::object();
+        }
+        if (!arguments.is_object()) {
+            throw mcp_exception(error_code::invalid_params, "Prompt arguments must be an object");
+        }
+        for (const auto& [name, value] : arguments.items()) {
+            if (!value.is_string()) {
+                throw mcp_exception(error_code::invalid_params, "Prompt argument '" + name + "' must be a string");
+            }
+        }
+        for (const auto& argument : entry->definition.arguments) {
+            if (argument.required && !arguments.contains(argument.name)) {
+                throw mcp_exception(error_code::invalid_params, "Missing prompt argument '" + argument.name + "'");
+            }
+        }
         json result = entry->handler(arguments, ctx);
 
         // Ensure the result contains description
@@ -2075,7 +2168,6 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     }
     auto sid_it = req.params.find("session_id");
     std::string session_id = sid_it != req.params.end() ? sid_it->second : "";
-    touch_session(session_id, req.remote_addr);
 
     // Setup response headers
     res.set_header("Content-Type", "application/json");
@@ -2086,6 +2178,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         reject_authorization(res, authorization);
         return;
     }
+    touch_session(session_id, req.remote_addr);
 
     // Handle OPTIONS request (CORS pre-flight)
     if (req.method == "OPTIONS") {
@@ -2123,6 +2216,12 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         LOG_ERROR("Failed to parse JSON request: ", e.what());
         res.status = 400;
         res.set_content("{\"error\":\"Invalid JSON\"}", "application/json");
+        return;
+    }
+    
+    if (!req_json.is_object()) {
+        res.status = 400;
+        res.set_content("{\"error\":\"JSON-RPC message must be an object\"}", "application/json");
         return;
     }
     
@@ -2166,6 +2265,18 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     
     // If it is a notification (no ID), process it directly and return 202 status code
     if (mcp_req.is_notification()) {
+        if (mcp_req.method == "initialize") {
+            set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request, "initialize must have an id");
+            return;
+        }
+        // Before the reply: the client's next request must find the session
+        // initialized, and the pool could run that one first.
+        if (mcp_req.method == "notifications/initialized") {
+            process_request(mcp_req, session_id, req.remote_addr);
+            res.status = 202;
+            res.set_content("Accepted", "text/plain");
+            return;
+        }
         // Process it asynchronously in the thread pool
         try {
             const std::string remote_addr = req.remote_addr;
@@ -2253,7 +2364,7 @@ void server::set_cors_headers(const httplib::Request& req,
     res.set_header("Access-Control-Allow-Methods", methods);
     res.set_header("Access-Control-Allow-Headers",
                    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate");
 }
 
 auth_result server::authorize_request(const httplib::Request& req,
@@ -2305,16 +2416,15 @@ void server::reject_authorization(httplib::Response& res,
     res.status = forbidden ? 403 : 401;
 
     std::string challenge = "Bearer";
-    if (!result.error.empty()) {
-        challenge += " error=" + quoted_auth_parameter(result.error);
-    }
-    if (!result.scope.empty()) {
-        challenge += " scope=" + quoted_auth_parameter(result.scope);
-    }
-    if (!auth_resource_metadata_url_.empty()) {
-        challenge += " resource_metadata=" +
-                     quoted_auth_parameter(auth_resource_metadata_url_);
-    }
+    const char* separator = " ";
+    const auto add = [&](const char* name, const std::string& value) {
+        if (value.empty()) return;
+        challenge += separator + std::string(name) + "=" + quoted_auth_parameter(value);
+        separator = ", ";
+    };
+    add("error", result.error);
+    add("scope", result.scope);
+    add("resource_metadata", auth_resource_metadata_url_);
     res.set_header("WWW-Authenticate", challenge);
     res.set_content(
         response::create_error(nullptr, error_code::invalid_request,
@@ -2391,13 +2501,13 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 
     // Get or create session
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
 
     const auto authorization = authorize_request(req, session_id);
     if (authorization.status != auth_status::authorized) {
         reject_authorization(res, authorization);
         return;
     }
+    touch_session(session_id, req.remote_addr);
 
     // Reflect the protocol version of this exchange on every response.
     {
@@ -2509,6 +2619,10 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 
     // Notifications (no id, or id=null): fire and forget.
     bool has_request_id = body.contains("id") && !body["id"].is_null();
+    if (!has_request_id && is_initialize) {
+        set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request, "initialize must have an id");
+        return;
+    }
     if (!has_request_id) {
         if (!session_id.empty()) {
             process_request(mcp_req, session_id, req.remote_addr);
@@ -2576,12 +2690,12 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
     set_cors_headers(req, res, "GET, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
     const auto authorization = authorize_request(req, session_id);
     if (authorization.status != auth_status::authorized) {
         reject_authorization(res, authorization);
         return;
     }
+    touch_session(session_id, req.remote_addr);
 
     {
         std::string ver = !session_id.empty() ? session_protocol_version(session_id) : "";
@@ -2672,12 +2786,12 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
     set_cors_headers(req, res, "DELETE, OPTIONS");
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
-    touch_session(session_id, req.remote_addr);
     const auto authorization = authorize_request(req, session_id);
     if (authorization.status != auth_status::authorized) {
         reject_authorization(res, authorization);
         return;
     }
+    touch_session(session_id, req.remote_addr);
 
     {
         std::string ver = !session_id.empty() ? session_protocol_version(session_id) : "";
@@ -2762,7 +2876,8 @@ json server::process_request(const request& req,
         
         // Special case: initialization
         if (req.method == "initialize") {
-            return handle_initialize(req, session_id, remote_addr);
+            // Only the legacy transport gets here; /mcp initializes sessions itself.
+            return handle_initialize(req, session_id, remote_addr, true);
         } else if (req.method == "ping") {
             return response::create_success(req.id, json::object()).to_json();
         } else if (req.method == "logging/setLevel") {
@@ -2877,7 +2992,8 @@ json server::process_request(const request& req,
 
 json server::handle_initialize(const request& req,
                                const std::string& session_id,
-                               const std::string& remote_addr) {
+                               const std::string& remote_addr,
+                               bool legacy_transport) {
     const json& params = req.params;
 
     // Version negotiation
@@ -2897,7 +3013,8 @@ json server::handle_initialize(const request& req,
     // otherwise return our latest supported version and let the client decide
     // whether to disconnect.
     std::string negotiated_version;
-    if (is_supported_version(requested_version)) {
+    if (is_supported_version(requested_version) ||
+        (legacy_transport && requested_version == "2024-11-05")) { // The version that transport is from.
         negotiated_version = requested_version;
     } else {
         LOG_WARNING("Client requested unsupported version ", requested_version,

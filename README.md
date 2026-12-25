@@ -109,6 +109,8 @@ server.register_resource_template(
     });
 ```
 
+A `{name}` holds no `/`, except as the last variable of a template with no `/` right after it: `file:///{path}` matches nested files. `{+name}` can always hold one. Values are percent-decoded and come from the client, so `%2e%2e%2f` arrives as `../`: check them before using them as paths.
+
 ## Server Setup
 
 ```cpp
@@ -352,6 +354,8 @@ mcp::json content = client.read_resource("app://status");
 bool alive = client.ping();
 ```
 
+If the connection drops, waiting calls fail and the client reconnects, giving up after five failed retries in a row (`is_running()` then turns false, and `initialize()` starts again). After a reconnect the client initializes its new session by itself, but the server has forgotten the old one: subscribe to resources again if you need them.
+
 ### Stdio Client
 
 ```cpp
@@ -361,6 +365,8 @@ client.initialize("My Client", "1.0.0");
 mcp::json resources = client.list_resources();
 mcp::json result = client.call_tool("read_file", {{"path", "README.md"}});
 ```
+
+The command runs without a shell (on Windows, through `cmd.exe`), so quote words that contain spaces. If the server exits, waiting calls fail at once, `is_running()` turns false, and `initialize()` starts it again.
 
 ## TLS / HTTPS
 

@@ -241,6 +241,7 @@ public:
         const auto superseded = [&] { return reconnectable && stream != stream_; };
 
         std::string message_copy;
+        bool keepalive = false;
         {
             std::unique_lock<std::mutex> lk(m_);
 
@@ -299,26 +300,18 @@ public:
             if (!result) {
                 // Timeout — send an SSE keepalive comment to detect broken
                 // connections and keep intermediaries from closing the stream.
-                try {
-                    if (!sink->write(":\n\n", 3)) {
-                        if (!reconnectable) {
-                            close_locked();
-                        }
-                        return false;
-                    }
-                } catch (...) {
-                    if (!reconnectable) {
-                        close_locked();
-                    }
-                    return false;
-                }
-                return true;
+                // Written below, without the lock: a slow client must not hold
+                // up those who send to it.
+                keepalive = true;
+                message_copy = ":\n\n";
             }
 
             // Pop exactly one event per wait_event call. The chunked content
             // provider loops, so multiple queued events drain across
             // successive calls in FIFO order.
-            if (!queue_.empty()) {
+            if (keepalive) {
+                // Nothing to take from the queue.
+            } else if (!queue_.empty()) {
                 message_copy = std::move(queue_.front());
                 queue_.pop_front();
             } else {
@@ -337,6 +330,9 @@ public:
         }
         if (!reconnectable) {
             close();
+            return false;
+        }
+        if (keepalive) {
             return false;
         }
         // The event was popped for a stream that just died. Put it back for
@@ -876,7 +872,7 @@ private:
     int port_;
     std::string name_;
     std::string version_;
-    json capabilities_;
+    json capabilities_ = json::object();
     std::string instructions_;
 
     // The HTTP server
@@ -1064,7 +1060,8 @@ private:
     // Handle initialization request
     json handle_initialize(const request& req,
                            const std::string& session_id,
-                           const std::string& remote_addr = "");
+                           const std::string& remote_addr = "",
+                           bool legacy_transport = false);
     
     // Check if a session is initialized
     bool is_session_initialized(const std::string& session_id) const;
