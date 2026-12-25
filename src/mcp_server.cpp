@@ -489,22 +489,29 @@ struct server_thread_scope {
     ~server_thread_scope() { current_server = previous; }
 };
 
-// httplib's worker pool, with each request marked as running on a server thread.
+// The threads for HTTP connections, with each request marked as running on a server thread. They start
+// on demand: an open SSE stream holds one for its lifetime, so the limit must be high, and httplib's
+// own pool starts all of them with the server.
 class server_task_queue : public httplib::TaskQueue {
   public:
-    server_task_queue(const mcp::server* owner, size_t threads, size_t max_queued)
-        : owner_(owner), pool_(threads, max_queued) {}
+    server_task_queue(const mcp::server* owner, unsigned int threads, size_t max_queued)
+        : owner_(owner), pool_(std::make_unique<mcp::thread_pool>(threads, max_queued)) {}
     bool enqueue(std::function<void()> fn) override {
-        return pool_.enqueue([owner = owner_, fn = std::move(fn)] {
-            server_thread_scope scope(owner);
-            fn();
-        });
+        try {
+            pool_->enqueue([owner = owner_, fn = std::move(fn)] {
+                server_thread_scope scope(owner);
+                fn();
+            });
+            return true;
+        } catch (const std::runtime_error&) {
+            return false; // the queue is full, or the system has no thread: httplib closes the socket
+        }
     }
-    void shutdown() override { pool_.shutdown(); }
+    void shutdown() override { pool_.reset(); }
 
   private:
     const mcp::server* owner_;
-    httplib::ThreadPool pool_;
+    std::unique_ptr<mcp::thread_pool> pool_;
 };
 } // anonymous namespace
 
