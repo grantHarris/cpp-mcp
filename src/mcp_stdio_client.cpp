@@ -73,6 +73,7 @@ stdio_client::~stdio_client() {
 
 bool stdio_client::initialize(const std::string& client_name, const std::string& client_version) {
     LOG_INFO("Initializing MCP stdio client...");
+    std::lock_guard<std::mutex> init_lock(init_mutex_);
     
     if (!start_server_process()) {
         LOG_ERROR("Failed to start server process");
@@ -240,11 +241,9 @@ void stdio_client::set_environment_variables(const json& env_vars) {
 
 bool stdio_client::start_server_process() {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (running_) {
-        LOG_INFO("Server process already running");
-        return true;
-    }
-    stop_locked(); // An earlier server may have exited by itself.
+    // A server takes one initialize, so every one gets a new server. This also
+    // cleans up after a server that exited by itself.
+    stop_locked();
 
     LOG_INFO("Starting server process: ", command_);
     try {
@@ -375,12 +374,23 @@ bool stdio_client::spawn_server_process() {
     PROCESS_INFORMATION process;
     ZeroMemory(&process, sizeof(process));
 
-    std::string command_line = "cmd.exe /c " + command_;
-    if (!CreateProcessA(NULL, &command_line[0], NULL, NULL, TRUE, CREATE_NO_WINDOW,
+    // With /s, cmd.exe removes the quotes added here and no others. Without it,
+    // a command that starts and ends with a quote would lose those.
+    std::string command_line = "cmd.exe /s /c \"" + command_ + "\"";
+    if (!CreateProcessA(NULL, &command_line[0], NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                         environment.data(), NULL, &startup, &process)) {
         LOG_ERROR("Failed to create process: ", GetLastError());
         return false;
     }
+    // The process is cmd.exe, and the server is its child. The job holds both, so
+    // that both can be ended. It must be set before cmd.exe runs.
+    process_job_ = CreateJobObjectA(NULL, NULL);
+    if (process_job_ != NULL && !AssignProcessToJobObject(process_job_, process.hProcess)) {
+        LOG_WARNING("Failed to put the server in a job: ", GetLastError());
+        CloseHandle(process_job_);
+        process_job_ = NULL;
+    }
+    ResumeThread(process.hThread);
     CloseHandle(process.hThread);
     process_handle_ = process.hProcess;
     server_stdin_ = our_stdin.release();
@@ -396,11 +406,15 @@ void stdio_client::end_process() {
         return;
     }
     if (WaitForSingleObject(process_handle_, static_cast<DWORD>(exit_time.count())) != WAIT_OBJECT_0) {
-        TerminateProcess(process_handle_, 1);
+        if (process_job_ == NULL || !TerminateJobObject(process_job_, 1)) {
+            TerminateProcess(process_handle_, 1);
+        }
         WaitForSingleObject(process_handle_, static_cast<DWORD>(terminate_time.count()));
     }
     CloseHandle(process_handle_);
     process_handle_ = NULL;
+    if (process_job_ != NULL) CloseHandle(process_job_);
+    process_job_ = NULL;
 }
 
 bool stdio_client::write_to_server(const std::string& text) {
@@ -723,6 +737,7 @@ void stdio_client::write_thread_func() {
             // The rest cannot be sent either. Answers to what was sent may still
             // come, so only the callers of the unsent requests are told.
             accept_writes_ = false;
+            running_ = false;
             std::deque<outgoing> unsent;
             unsent.swap(outbox_);
             outbox_bytes_ = 0;

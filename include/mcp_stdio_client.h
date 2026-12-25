@@ -206,11 +206,15 @@ private:
     // Server command
     std::string command_;
 
+    // One initialize() at a time; taken before lifecycle_mutex_
+    std::mutex init_mutex_;
+
     // Serializes starting and stopping
     std::mutex lifecycle_mutex_;
 
 #if defined(_WIN32)
     HANDLE process_handle_ = NULL;
+    HANDLE process_job_ = NULL;
     HANDLE server_stdin_ = NULL;
     HANDLE server_stdout_ = NULL;
     std::atomic<DWORD> write_thread_id_{0};
@@ -223,7 +227,7 @@ private:
     std::unique_ptr<std::thread> read_thread_;
     std::unique_ptr<std::thread> write_thread_;
 
-    // True while the server can answer
+    // True while requests can be sent and answered
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_reading_{false};
 
