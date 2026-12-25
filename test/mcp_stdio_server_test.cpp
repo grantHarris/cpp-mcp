@@ -16,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 using namespace mcp;
 
@@ -270,8 +273,19 @@ TEST(StdioServerTest, InitializeValidationAndClientResponses) {
     server::configuration conf;
     server srv(conf);
     srv.set_capabilities({{"tools", json::object()}});
+    std::atomic<int> tool_calls{0};
+    srv.register_tool(
+        tool_builder("probe").with_description("Probe").build(),
+        [&](const json&, const request_context&) -> json {
+            ++tool_calls;
+            return json::array({{{"type", "text"}, {"text", "ran"}}});
+        });
 
     const std::string input =
+        // notifications/initialized before initialize must NOT open the session
+        initialized_notification() +
+        json({{"jsonrpc", "2.0"}, {"id", 0}, {"method", "tools/call"},
+              {"params", {{"name", "probe"}}}}).dump() + "\n" +
         // initialize without id must be rejected
         json({{"jsonrpc", "2.0"}, {"method", "initialize"},
               {"params", {{"protocolVersion", MCP_VERSION}}}}).dump() + "\n" +
@@ -289,17 +303,21 @@ TEST(StdioServerTest, InitializeValidationAndClientResponses) {
         json({{"jsonrpc", "2.0"}, {"id", 4}, {"method", "tools/list"}}).dump() + "\n";
 
     const auto replies = run_stdio(srv, input);
-    ASSERT_EQ(5u, replies.size());
-    EXPECT_TRUE(replies[0]["id"].is_null());
+    EXPECT_EQ(0, tool_calls.load());
+    ASSERT_EQ(6u, replies.size());
+    EXPECT_EQ(0, replies[0]["id"]);
     EXPECT_EQ(-32600, replies[0]["error"]["code"]);
-    EXPECT_EQ(1, replies[1]["id"]);
+    EXPECT_TRUE(replies[1]["id"].is_null());
     EXPECT_EQ(-32600, replies[1]["error"]["code"]);
-    EXPECT_EQ(2, replies[2]["id"]);
-    EXPECT_TRUE(replies[2].contains("result"));
-    EXPECT_EQ(3, replies[3]["id"]);
-    EXPECT_EQ(-32600, replies[3]["error"]["code"]);
-    EXPECT_EQ(4, replies[4]["id"]);
-    EXPECT_EQ(json::array(), replies[4]["result"]["tools"]);
+    EXPECT_EQ(1, replies[2]["id"]);
+    EXPECT_EQ(-32600, replies[2]["error"]["code"]);
+    EXPECT_EQ(2, replies[3]["id"]);
+    EXPECT_TRUE(replies[3].contains("result"));
+    EXPECT_EQ(3, replies[4]["id"]);
+    EXPECT_EQ(-32600, replies[4]["error"]["code"]);
+    EXPECT_EQ(4, replies[5]["id"]);
+    ASSERT_EQ(1u, replies[5]["result"]["tools"].size());
+    EXPECT_EQ("probe", replies[5]["result"]["tools"][0]["name"]);
 }
 
 TEST(StdioServerTest, ParseErrorSizeLimitAndDepthLimitRecover) {
@@ -534,7 +552,284 @@ TEST(StdioServerTest, SessionHooksAndStopFromHandlerDoNotDeadlock) {
     EXPECT_TRUE(saw_bye);
 }
 
+TEST(StdioServerTest, ThrowingSessionOpenHookRepliesErrorAndCleansUp) {
+    server::configuration conf;
+    server srv(conf);
+    srv.set_capabilities({{"tools", json::object()}});
+    std::atomic<bool> should_throw{true};
+    std::atomic<int> cleaned{0};
+    srv.register_session_open("boom", [&](const std::string&) {
+        if (should_throw.load()) {
+            throw std::runtime_error("open hook failed");
+        }
+    });
+    srv.register_session_cleanup("boom", [&](const std::string&) { ++cleaned; });
+
+    const auto first = run_stdio(srv, init_request(1).dump() + "\n");
+    ASSERT_EQ(1u, first.size());
+    EXPECT_EQ(1, first[0]["id"]);
+    EXPECT_EQ(-32603, first[0]["error"]["code"]);
+    EXPECT_FALSE(srv.is_running());
+    EXPECT_EQ(1, cleaned.load());
+    EXPECT_TRUE(srv.get_sessions().empty());
+
+    // A second start_stdio() must succeed once the hook stops throwing.
+    should_throw = false;
+    const auto second = run_stdio(srv, init_request(2).dump() + "\n");
+    ASSERT_EQ(1u, second.size());
+    EXPECT_EQ(2, second[0]["id"]);
+    EXPECT_TRUE(second[0].contains("result"));
+    EXPECT_FALSE(srv.is_running());
+}
+
+TEST(StdioServerTest, StreamReadErrorDoesNotBusyLoop) {
+    struct throwing_buf : std::streambuf {
+        int calls = 0;
+        int_type underflow() override {
+            ++calls;
+            throw std::runtime_error("read failure");
+        }
+    } bad_buf;
+    std::istream in(&bad_buf);
+    std::ostringstream out;
+    server::configuration conf;
+    server srv(conf);
+
+    const auto start = std::chrono::steady_clock::now();
+    srv.start_stdio(in, out);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_LE(bad_buf.calls, 2);
+    EXPECT_FALSE(srv.is_running());
+}
+
+TEST(StdioServerTest, EofGracePeriodCancelsWaitingHandlers) {
+    server::configuration conf;
+    conf.stdio_eof_grace_ms = 50;
+    server srv(conf);
+    srv.set_capabilities({{"tools", json::object()}});
+
+    std::atomic<bool> saw_cancel{false};
+    srv.register_tool(
+        tool_builder("wait_cancel").with_description("Wait for cancel").build(),
+        [&](const json&, const request_context& ctx) -> json {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (srv.is_cancelled(ctx)) {
+                    saw_cancel = true;
+                    return json::array({{{"type", "text"}, {"text", "cancelled"}}});
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return json::array({{{"type", "text"}, {"text", "timed_out"}}});
+        });
+
+    const std::string input =
+        init_request(0).dump() + "\n" +
+        initialized_notification() +
+        json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", {{"name", "wait_cancel"}}}}).dump() + "\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto replies = run_stdio(srv, input);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_TRUE(saw_cancel.load());
+    ASSERT_EQ(2u, replies.size());
+    EXPECT_EQ("cancelled", replies[1]["result"]["content"][0]["text"]);
+}
+
+TEST(StdioServerTest, DefaultOverloadUntiesCinAndCerr) {
+    server::configuration conf;
+    server srv(conf);
+    srv.set_capabilities({{"tools", json::object()}});
+
+    std::ostream* cin_tie_inside = reinterpret_cast<std::ostream*>(1);
+    std::ostream* cerr_tie_inside = reinterpret_cast<std::ostream*>(1);
+    srv.register_tool(
+        tool_builder("check_ties").with_description("Check ties").build(),
+        [&](const json&, const request_context&) -> json {
+            cin_tie_inside = std::cin.tie();
+            cerr_tie_inside = std::cerr.tie();
+            return json::array({{{"type", "text"}, {"text", "ok"}}});
+        });
+
+    const std::string input =
+        init_request(0).dump() + "\n" +
+        initialized_notification() +
+        json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", {{"name", "check_ties"}}}}).dump() + "\n";
+
+    std::ostream* const orig_cin_tie = std::cin.tie(&std::cout);
+    std::ostream* const orig_cerr_tie = std::cerr.tie(&std::cout);
+    std::istringstream in(input);
+    std::ostringstream out;
+    auto* orig_cin = std::cin.rdbuf(in.rdbuf());
+    auto* orig_cout = std::cout.rdbuf(out.rdbuf());
+    struct restore_guard {
+        std::streambuf* in_buf;
+        std::streambuf* out_buf;
+        std::ostream* cin_t;
+        std::ostream* cerr_t;
+        ~restore_guard() {
+            std::cin.rdbuf(in_buf);
+            std::cout.rdbuf(out_buf);
+            std::cin.tie(cin_t);
+            std::cerr.tie(cerr_t);
+        }
+    } restore{orig_cin, orig_cout, orig_cin_tie, orig_cerr_tie};
+
+    srv.start_stdio();
+    EXPECT_EQ(nullptr, cin_tie_inside);
+    EXPECT_EQ(nullptr, cerr_tie_inside);
+    EXPECT_EQ(&std::cout, std::cin.tie());
+    EXPECT_EQ(&std::cout, std::cerr.tie());
+}
+
 #if !defined(_WIN32)
+namespace {
+struct stdin_pipe_redirect {
+    int saved_stdin = -1;
+    int pipe_fds[2] = {-1, -1};
+    stdin_pipe_redirect() {
+        saved_stdin = ::dup(STDIN_FILENO);
+        if (::pipe(pipe_fds) == 0) {
+            ::dup2(pipe_fds[0], STDIN_FILENO);
+            ::close(pipe_fds[0]);
+            pipe_fds[0] = -1;
+        }
+    }
+    ~stdin_pipe_redirect() {
+        if (pipe_fds[1] != -1) ::close(pipe_fds[1]);
+        if (pipe_fds[0] != -1) ::close(pipe_fds[0]);
+        if (saved_stdin != -1) {
+            ::dup2(saved_stdin, STDIN_FILENO);
+            ::close(saved_stdin);
+        }
+    }
+    void write_all(const std::string& text) {
+        size_t sent = 0;
+        while (sent < text.size()) {
+            const ssize_t n = ::write(pipe_fds[1], text.data() + sent, text.size() - sent);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    }
+};
+} // namespace
+
+TEST(StdioServerTest, StopFromAnotherThreadUnblocksIdleStdinPipe) {
+    stdin_pipe_redirect pipe_in;
+    ASSERT_NE(-1, pipe_in.pipe_fds[1]);
+
+    std::ostringstream out;
+    auto* orig_cout = std::cout.rdbuf(out.rdbuf());
+    struct restore_cout {
+        std::streambuf* buf;
+        ~restore_cout() { std::cout.rdbuf(buf); }
+    } restore{orig_cout};
+
+    auto srv = std::make_unique<server>(server::configuration{});
+    std::thread reader([&] { srv->start_stdio(); });
+
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (!srv->is_running() &&
+           std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(2)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(srv->is_running());
+
+    // Pipe write end remains open and idle; stop() must unblock start_stdio()
+    // and wait for it to leave so destroying srv immediately is safe.
+    const auto stop_start = std::chrono::steady_clock::now();
+    srv->stop();
+    srv.reset();
+    reader.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_start, std::chrono::seconds(2));
+}
+
+TEST(StdioServerTest, StopFromHandlerUnblocksIdleStdinPipe) {
+    stdin_pipe_redirect pipe_in;
+    ASSERT_NE(-1, pipe_in.pipe_fds[1]);
+
+    memory_pipe_buf out_buf;
+    std::ostream out(&out_buf);
+    auto* orig_cout = std::cout.rdbuf(out.rdbuf());
+    struct restore_cout {
+        std::streambuf* buf;
+        ~restore_cout() { std::cout.rdbuf(buf); }
+    } restore{orig_cout};
+
+    server::configuration conf;
+    server srv(conf);
+    srv.set_capabilities({{"tools", json::object()}});
+    srv.register_tool(
+        tool_builder("shutdown").with_description("Stop").build(),
+        [&](const json&, const request_context&) -> json {
+            srv.stop();
+            return json::array({{{"type", "text"}, {"text", "bye"}}});
+        });
+
+    std::thread reader([&] { srv.start_stdio(); });
+    pipe_in.write_all(init_request(0).dump() + "\n");
+    ASSERT_EQ(0, json::parse(out_buf.read_line())["id"]);
+    pipe_in.write_all(initialized_notification());
+
+    const auto start = std::chrono::steady_clock::now();
+    pipe_in.write_all(json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                            {"params", {{"name", "shutdown"}}}}).dump() + "\n");
+    // Pipe write end stays open — start_stdio() must still return promptly.
+    reader.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_FALSE(srv.is_running());
+}
+
+TEST(StdioServerTest, StdoutFailureUnblocksIdleStdinPipe) {
+    stdin_pipe_redirect pipe_in;
+    ASSERT_NE(-1, pipe_in.pipe_fds[1]);
+
+    // Succeeds for the initialize reply, then fails on the worker's tools/call reply.
+    struct fail_on_worker_buf : std::streambuf {
+        std::atomic<bool> fail{false};
+        memory_pipe_buf inner;
+        int_type overflow(int_type ch) override {
+            return fail.load() ? traits_type::eof() : inner.sputc(traits_type::to_char_type(ch));
+        }
+        std::streamsize xsputn(const char* s, std::streamsize n) override {
+            return fail.load() ? 0 : inner.sputn(s, n);
+        }
+    } out_buf;
+    auto* orig_cout = std::cout.rdbuf(&out_buf);
+    struct restore_cout {
+        std::streambuf* buf;
+        ~restore_cout() {
+            std::cout.clear();
+            std::cout.rdbuf(buf);
+        }
+    } restore{orig_cout};
+
+    server::configuration conf;
+    server srv(conf);
+    srv.set_capabilities({{"tools", json::object()}});
+    srv.register_tool(
+        tool_builder("echo").with_description("Echo").build(),
+        [](const json&, const request_context&) -> json {
+            return json::array({{{"type", "text"}, {"text", "hi"}}});
+        });
+
+    std::thread reader([&] { srv.start_stdio(); });
+    pipe_in.write_all(init_request(0).dump() + "\n");
+    ASSERT_EQ(0, json::parse(out_buf.inner.read_line())["id"]);
+    pipe_in.write_all(initialized_notification());
+
+    out_buf.fail = true;
+    const auto start = std::chrono::steady_clock::now();
+    pipe_in.write_all(json({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                            {"params", {{"name", "echo"}}}}).dump() + "\n");
+    // Worker hits broken stdout while pipe_in remains open and idle.
+    reader.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_FALSE(srv.is_running());
+}
+
 TEST(StdioServerTest, EndToEndWithStdioClient) {
     stdio_client client(std::string("\"") + STDIO_REAL_SERVER + "\"");
     ASSERT_TRUE(client.initialize("EndToEndClient", "1.0"));

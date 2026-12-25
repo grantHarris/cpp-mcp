@@ -146,7 +146,7 @@ srv.start(true);  // blocking (or false to run in the background)
 srv.start_stdio();  // blocks until stdin closes, stdout fails, or stop() is called
 ```
 
-In stdio mode, all server logs go to `stderr`; handlers must never write to `stdout`. Server-to-client notifications (`send_log`, `send_progress`, `list_changed`, `resources/updated`) are written as newline-delimited JSON on `stdout`, and requests run on the thread pool so `notifications/cancelled` and concurrent calls are not blocked by a slow handler. See `examples/stdio_server_example.cpp` for a complete standalone server.
+In stdio mode, all server logs go to `stderr`; handlers must never write to `stdout`. Server-to-client notifications (`send_log`, `send_progress`, `list_changed`, `resources/updated`) are written as newline-delimited JSON on `stdout`, and requests run on the thread pool so `notifications/cancelled` and concurrent calls are not blocked by a slow handler. On POSIX, `stop()` wakes an idle `start_stdio()` reader immediately and waits for it to finish; with custom `std::istream` overloads (or on Windows), close the input stream to unblock a blocked read. On normal `stdin` EOF, in-flight handlers get up to `conf.stdio_eof_grace_ms` (default `2000` ms) to complete before cancellation is signalled. See `examples/stdio_server_example.cpp` for a complete standalone server.
 
 ### Public HTTP Deployment
 

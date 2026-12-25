@@ -524,6 +524,12 @@ public:
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
 
         /**
+         * Grace period in milliseconds after stdin EOF in start_stdio() before
+         * cancelling still-running handlers (0 = cancel immediately on EOF).
+         */
+        unsigned int stdio_eof_grace_ms{ 2000 };
+
+        /**
          * If non-empty, requests with an Origin header NOT in this set are
          * rejected with HTTP 403 (DNS-rebinding protection per spec
          * 2025-11-25). Empty means no Origin check, suitable for loopback or
@@ -595,7 +601,11 @@ public:
      * @brief Start the server using stdio transport on the given streams
      *
      * Reads newline-delimited JSON-RPC messages from @p in and writes
-     * responses and server notifications to @p out.
+     * responses and server notifications to @p out. Because a generic
+     * std::istream read cannot be interrupted externally, if another thread
+     * calls stop() while @p in is blocked, the caller must close or unblock
+     * @p in so start_stdio() can return; stop() waits for start_stdio() to
+     * finish before returning.
      */
     void start_stdio(std::istream& in, std::ostream& out);
     
@@ -931,8 +941,11 @@ private:
     // Active stdio transport session, when running via start_stdio().
     struct stdio_sink;
     std::atomic<bool> stdio_active_{false};
+    std::condition_variable stdio_done_cv_;
     std::string stdio_session_id_;
     std::shared_ptr<stdio_sink> stdio_sink_;
+    std::function<void()> stdio_wake_;
+    unsigned int stdio_eof_grace_ms_ = 2000;
 
     // Endpoint paths
     std::string sse_endpoint_;

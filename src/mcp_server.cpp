@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -18,6 +19,15 @@
 #include <random>
 #include <regex>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#if defined(__GLIBCXX__) && __has_include(<ext/stdio_filebuf.h>)
+#include <ext/stdio_filebuf.h>
+#define MCP_HAVE_GLIBCXX_STDIO_FILEBUF 1
+#endif
+#endif
 
 namespace {
 bool file_exists(const std::string& path) {
@@ -47,8 +57,27 @@ bool is_strict_jsonrpc_id(const mcp::json& id) {
     return id.is_string() || id.is_number_integer();
 }
 
+// Captured before tests may redirect std::cin.rdbuf(...).
+std::streambuf* const kInitialCinBuf = std::cin.rdbuf();
+
+bool is_standard_stdin(std::istream& in) {
+    if (&in != &std::cin) {
+        return false;
+    }
+    std::streambuf* const buf = std::cin.rdbuf();
+    if (buf == kInitialCinBuf) {
+        return true;
+    }
+#if defined(MCP_HAVE_GLIBCXX_STDIO_FILEBUF)
+    if (auto* fb = dynamic_cast<__gnu_cxx::stdio_filebuf<char>*>(buf)) {
+        return fb->fd() == STDIN_FILENO;
+    }
+#endif
+    return false;
+}
+
 // Reads one newline-delimited message from `in` without buffering an oversized
-// line in memory. Returns false on EOF when no bytes were read.
+// line in memory. Returns false on EOF or stream error when no bytes were read.
 bool read_stdio_line(std::istream& in, std::string& line, size_t max_bytes, bool& too_long) {
     line.clear();
     too_long = false;
@@ -69,11 +98,17 @@ bool read_stdio_line(std::istream& in, std::string& line, size_t max_bytes, bool
     bool got_any = false;
     while (true) {
         in.getline(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        if (in.bad()) {
+            return false;
+        }
         const std::streamsize extracted = in.gcount();
         if (extracted == 0 && (!in.fail() || in.eof())) {
             return got_any;
         }
-        const bool hit_buffer_limit = in.fail() && !in.eof();
+        const bool hit_buffer_limit = in.fail() && !in.eof() && extracted > 0;
+        if (in.fail() && !in.eof() && extracted == 0) {
+            return false;
+        }
         // getline includes '\n' in gcount() when found, without storing it in chunk.
         size_t payload = static_cast<size_t>(extracted);
         const bool saw_newline = !hit_buffer_limit && !in.eof() && payload > 0;
@@ -100,9 +135,6 @@ bool read_stdio_line(std::istream& in, std::string& line, size_t max_bytes, bool
             in.clear(in.rdstate() & ~std::ios::failbit);
             continue;
         }
-        if (in.bad()) {
-            return false;
-        }
         break;
     }
     if (!too_long && !line.empty() && line.back() == '\r') {
@@ -110,6 +142,155 @@ bool read_stdio_line(std::istream& in, std::string& line, size_t max_bytes, bool
     }
     return got_any;
 }
+
+#if !defined(_WIN32)
+// Interruptible POSIX fd reader using poll() + a self-pipe so stop() or a
+// stdout write failure unblocks start_stdio() immediately while stdin is idle.
+class stdio_fd_reader {
+public:
+    explicit stdio_fd_reader(int fd) : fd_(fd) {
+        int fds[2];
+        if (::pipe(fds) == 0) {
+            ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+            ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+            ::fcntl(fds[0], F_SETFL, ::fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+            ::fcntl(fds[1], F_SETFL, ::fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+            wake_read_ = fds[0];
+            wake_write_ = std::make_shared<wake_handle>(fds[1]);
+        }
+    }
+
+    ~stdio_fd_reader() {
+        if (wake_write_) {
+            wake_write_->close_fd();
+        }
+        if (wake_read_ != -1) {
+            ::close(wake_read_);
+        }
+    }
+
+    bool valid() const { return wake_read_ != -1 && wake_write_ != nullptr; }
+
+    std::function<void()> waker() const {
+        auto handle = wake_write_;
+        return [handle]() { handle->wake(); };
+    }
+
+    bool read_line(std::string& line,
+                   size_t max_bytes,
+                   bool& too_long,
+                   const std::atomic<bool>& running,
+                   const std::function<bool()>& output_failed) {
+        line.clear();
+        too_long = false;
+        if (!running || output_failed()) {
+            return false;
+        }
+        while (true) {
+            if (!buf_.empty()) {
+                const size_t nl = buf_.find('\n');
+                if (nl != std::string::npos) {
+                    append_chunk(buf_.data(), nl, true, line, max_bytes, too_long);
+                    buf_.erase(0, nl + 1);
+                    got_any_ = false;
+                    strip_cr(line, too_long);
+                    return true;
+                }
+                append_chunk(buf_.data(), buf_.size(), false, line, max_bytes, too_long);
+                buf_.clear();
+                got_any_ = true;
+            }
+            if (eof_) {
+                if (got_any_) {
+                    got_any_ = false;
+                    strip_cr(line, too_long);
+                    return true;
+                }
+                return false;
+            }
+            if (!running || output_failed()) {
+                return false;
+            }
+            pollfd fds[2] = {{fd_, POLLIN, 0}, {wake_read_, POLLIN, 0}};
+            const int rc = ::poll(fds, 2, -1);
+            if (rc == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (!running || output_failed() || (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                return false;
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                char chunk[4096];
+                const ssize_t n = ::read(fd_, chunk, sizeof(chunk));
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (n == 0) {
+                    eof_ = true;
+                    continue;
+                }
+                buf_.append(chunk, static_cast<size_t>(n));
+            }
+        }
+    }
+
+private:
+    struct wake_handle {
+        std::mutex m;
+        int fd = -1;
+        explicit wake_handle(int f) : fd(f) {}
+        void wake() {
+            std::lock_guard<std::mutex> lk(m);
+            if (fd != -1) {
+                const char byte = 1;
+                const ssize_t ignored = ::write(fd, &byte, 1);
+                (void)ignored;
+            }
+        }
+        void close_fd() {
+            std::lock_guard<std::mutex> lk(m);
+            if (fd != -1) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+
+    static void append_chunk(const char* data, size_t len, bool saw_newline,
+                             std::string& line, size_t max_bytes, bool& too_long) {
+        if (too_long || len == 0) {
+            return;
+        }
+        if (max_bytes == 0 || line.size() + len <= max_bytes) {
+            line.append(data, len);
+        } else if (saw_newline && line.size() + len == max_bytes + 1 && data[len - 1] == '\r') {
+            line.append(data, len - 1);
+        } else {
+            too_long = true;
+            line.clear();
+        }
+    }
+
+    static void strip_cr(std::string& line, bool too_long) {
+        if (!too_long && !line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+    }
+
+    int fd_;
+    int wake_read_ = -1;
+    std::shared_ptr<wake_handle> wake_write_;
+    std::string buf_;
+    bool got_any_ = false;
+    bool eof_ = false;
+};
+#endif
 
 mcp::json request_id_or_null(const mcp::json& message) {
     if (message.is_object() && message.contains("id") && is_valid_jsonrpc_id(message["id"])) {
@@ -705,21 +886,31 @@ namespace mcp {
 struct server::stdio_sink {
     std::mutex mutex;
     std::ostream* out = nullptr;
+    std::function<void()> on_fail;
     bool failed = false;
 
-    explicit stdio_sink(std::ostream* stream) : out(stream) {}
+    explicit stdio_sink(std::ostream* stream, std::function<void()> fail_cb = {})
+        : out(stream), on_fail(std::move(fail_cb)) {}
 
     bool write_line(const std::string& json_line) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!out || failed) {
-            return false;
+        std::function<void()> notify;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!out || failed) {
+                return false;
+            }
+            (*out) << json_line << '\n' << std::flush;
+            if (!(*out)) {
+                failed = true;
+                notify = on_fail;
+            } else {
+                return true;
+            }
         }
-        (*out) << json_line << '\n' << std::flush;
-        if (!(*out)) {
-            failed = true;
-            return false;
+        if (notify) {
+            notify();
         }
-        return true;
+        return false;
     }
 
     bool has_failed() {
@@ -730,6 +921,7 @@ struct server::stdio_sink {
     void detach() {
         std::lock_guard<std::mutex> lock(mutex);
         out = nullptr;
+        on_fail = {};
     }
 };
 
@@ -744,6 +936,7 @@ server::server(const server::configuration& conf)
     , thread_pool_(conf.threadpool_size, conf.max_queued_tasks)
     , max_sessions_(conf.max_sessions)
     , session_timeout_(conf.session_timeout)
+    , stdio_eof_grace_ms_(conf.stdio_eof_grace_ms)
     , allowed_origins_(conf.allowed_origins)
     , enable_legacy_sse_transport_(conf.enable_legacy_sse_transport)
     , expose_error_details_(conf.expose_error_details)
@@ -947,26 +1140,88 @@ bool server::start(bool blocking) {
 }
 
 void server::start_stdio() {
+    // Untie std::cin and std::cerr from std::cout for the duration of stdio
+    // serving so LOG_* lines and stdin reads never flush std::cout outside
+    // stdio_sink's lock (critical if the host uses sync_with_stdio(false)).
+    struct untie_guard {
+        std::ostream* cin_tie;
+        std::ostream* cerr_tie;
+        untie_guard() : cin_tie(std::cin.tie(nullptr)), cerr_tie(std::cerr.tie(nullptr)) {}
+        ~untie_guard() {
+            std::cin.tie(cin_tie);
+            std::cerr.tie(cerr_tie);
+        }
+    } untie;
     start_stdio(std::cin, std::cout);
 }
 
 void server::start_stdio(std::istream& in, std::ostream& out) {
+    struct pending_state {
+        std::mutex mutex;
+        std::condition_variable cv;
+        size_t count = 0;
+
+        void add() {
+            std::lock_guard<std::mutex> lk(mutex);
+            ++count;
+        }
+        void done() {
+            std::lock_guard<std::mutex> lk(mutex);
+            if (--count == 0) {
+                cv.notify_all();
+            }
+        }
+        bool wait_for(std::chrono::milliseconds grace) {
+            std::unique_lock<std::mutex> lk(mutex);
+            return cv.wait_for(lk, grace, [this] { return count == 0; });
+        }
+        void wait_all() {
+            std::unique_lock<std::mutex> lk(mutex);
+            cv.wait(lk, [this] { return count == 0; });
+        }
+    };
+
+#if !defined(_WIN32)
+    std::unique_ptr<stdio_fd_reader> fd_reader;
+    if (is_standard_stdin(in)) {
+        auto candidate = std::make_unique<stdio_fd_reader>(STDIN_FILENO);
+        if (candidate->valid()) {
+            fd_reader = std::move(candidate);
+        }
+    }
+    const std::function<void()> waker = fd_reader ? fd_reader->waker() : std::function<void()>{};
+#else
+    const std::function<void()> waker;
+#endif
+
     std::string session_id;
     std::shared_ptr<stdio_sink> sink;
     {
-        std::lock_guard<std::mutex> stop_lock(stop_mutex_);
-        if (stop_in_progress_ || started_ || running_ || stdio_active_) {
-            LOG_WARNING("Cannot start stdio transport: server is already running or stopping");
+        std::unique_lock<std::mutex> stop_lock(stop_mutex_);
+        // Finish any deferred stop() from a previous session before checking state.
+        while (true) {
+            stop_cv_.wait(stop_lock, [this] { return !stop_in_progress_; });
+            if (!deferred_stop_thread_.joinable()) {
+                break;
+            }
+            std::thread finished = std::move(deferred_stop_thread_);
+            stop_lock.unlock();
+            finished.join();
+            stop_lock.lock();
+        }
+        if (started_ || running_ || stdio_active_) {
+            LOG_WARNING("Cannot start stdio transport: server is already running");
             return;
         }
         session_id = generate_session_id();
-        sink = std::make_shared<stdio_sink>(&out);
+        sink = std::make_shared<stdio_sink>(&out, waker);
         auto dispatcher = std::make_shared<event_dispatcher>();
         dispatcher->update_activity();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stdio_session_id_ = session_id;
             stdio_sink_ = sink;
+            stdio_wake_ = waker;
             session_dispatchers_[session_id] = std::move(dispatcher);
             running_ = true;
             started_ = true;
@@ -974,16 +1229,9 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
         }
     }
 
-    std::mutex pending_mutex;
-    std::condition_variable pending_cv;
-    size_t pending_tasks = 0;
+    auto pending = std::make_shared<pending_state>();
 
-    auto wait_pending = [&]() {
-        std::unique_lock<std::mutex> lk(pending_mutex);
-        pending_cv.wait(lk, [&]() { return pending_tasks == 0; });
-    };
-
-    auto erase_in_flight = [&](const std::string& rid) {
+    auto erase_in_flight = [this, session_id](const std::string& rid) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto session = in_flight_requests_.find(session_id);
         if (session != in_flight_requests_.end()) {
@@ -993,6 +1241,66 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
             }
         }
     };
+
+    // Guaranteed teardown even if an unexpected exception escapes the loop.
+    // Notifies stop_impl() via stdio_done_cv_ as its very last action so stop()
+    // never returns while this stack frame is still touching `this` or `out`.
+    struct stdio_teardown {
+        server* self;
+        std::string session_id;
+        std::shared_ptr<stdio_sink> sink;
+        std::shared_ptr<pending_state> pending;
+
+        ~stdio_teardown() {
+            // If stdout already broke or stop() already cleared running_, cancel
+            // immediately. On normal EOF, give pipelined handlers a bounded
+            // grace period to finish before cancelling so a handler polling
+            // is_cancelled() cannot leave an orphan process.
+            if (sink->has_failed() || !self->running_) {
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->running_ = false;
+                }
+                pending->wait_all();
+            } else {
+                const auto grace = std::chrono::milliseconds(self->stdio_eof_grace_ms_);
+                if (grace.count() == 0 || !pending->wait_for(grace)) {
+                    {
+                        std::lock_guard<std::mutex> lock(self->mutex_);
+                        self->running_ = false;
+                    }
+                    pending->wait_all();
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                self->running_ = false;
+                if (self->stdio_session_id_ == session_id) {
+                    self->stdio_session_id_.clear();
+                    self->stdio_sink_.reset();
+                    self->stdio_wake_ = {};
+                }
+            }
+            {
+                server_thread_scope scope(self);
+                self->close_session(session_id);
+            }
+            sink->detach();
+
+            {
+                std::lock_guard<std::mutex> stop_lock(self->stop_mutex_);
+                if (!self->stop_in_progress_) {
+                    self->started_ = false;
+                }
+                self->stdio_active_ = false;
+                // Notify while holding stop_mutex_ so stop() cannot wake,
+                // return, and let the caller destroy `self` (and stdio_done_cv_)
+                // before notify_all() finishes.
+                self->stdio_done_cv_.notify_all();
+            }
+        }
+    } teardown{this, session_id, sink, pending};
 
     {
         server_thread_scope scope(this);
@@ -1004,8 +1312,17 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
             return sink->write_line(wire(response::create_error(id, code, message).to_json()));
         };
 
-        while (running_ && !sink->has_failed() &&
-               read_stdio_line(in, line, max_request_body_size_, too_long)) {
+        auto read_next = [&]() -> bool {
+#if !defined(_WIN32)
+            if (fd_reader) {
+                return fd_reader->read_line(line, max_request_body_size_, too_long, running_,
+                                            [&sink]() { return sink->has_failed(); });
+            }
+#endif
+            return read_stdio_line(in, line, max_request_body_size_, too_long);
+        };
+
+        while (running_ && !sink->has_failed() && read_next()) {
             if (!running_) {
                 break;
             }
@@ -1094,7 +1411,32 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
                     }
                     continue;
                 }
-                const json res = handle_initialize(req, session_id, "stdio");
+                json res;
+                try {
+                    res = handle_initialize(req, session_id, "stdio");
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Exception during stdio initialize: ", e.what());
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        session_clients_.erase(session_id);
+                        session_protocol_versions_.erase(session_id);
+                    }
+                    res = response::create_error(
+                        req.id, error_code::internal_error,
+                        expose_error_details_ ? "Internal error: " + std::string(e.what())
+                                              : "Internal error")
+                              .to_json();
+                } catch (...) {
+                    LOG_ERROR("Unknown exception during stdio initialize");
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        session_clients_.erase(session_id);
+                        session_protocol_versions_.erase(session_id);
+                    }
+                    res = response::create_error(
+                        req.id, error_code::internal_error, "Internal error")
+                              .to_json();
+                }
                 if (!res.contains("error")) {
                     initialized_seen = true;
                 }
@@ -1107,38 +1449,29 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
             // Built-in state mutations run synchronously so pipelined requests
             // observe them immediately and cancellation interrupts running tools.
             if (req.is_notification()) {
-                if (req.method == "notifications/initialized" ||
-                    req.method == "notifications/cancelled") {
+                if (req.method == "notifications/initialized") {
+                    if (initialized_seen) {
+                        process_request(req, session_id, "stdio");
+                    }
+                    continue;
+                }
+                if (req.method == "notifications/cancelled") {
                     process_request(req, session_id, "stdio");
                     continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lk(pending_mutex);
-                    ++pending_tasks;
-                }
+                pending->add();
                 try {
-                    thread_pool_.enqueue([this, req = std::move(req), session_id,
-                                          &pending_mutex, &pending_cv, &pending_tasks]() {
+                    thread_pool_.enqueue([this, req = std::move(req), session_id, pending]() {
                         server_thread_scope worker_scope(this);
                         struct task_guard {
-                            std::mutex& m;
-                            std::condition_variable& cv;
-                            size_t& count;
-                            ~task_guard() {
-                                std::lock_guard<std::mutex> lk(m);
-                                if (--count == 0) {
-                                    cv.notify_all();
-                                }
-                            }
-                        } guard{pending_mutex, pending_cv, pending_tasks};
+                            std::shared_ptr<pending_state> p;
+                            ~task_guard() { p->done(); }
+                        } guard{pending};
                         process_request(req, session_id, "stdio");
                     });
                 } catch (const std::exception& e) {
                     LOG_WARNING("Failed to enqueue stdio notification: ", e.what());
-                    std::lock_guard<std::mutex> lk(pending_mutex);
-                    if (--pending_tasks == 0) {
-                        pending_cv.notify_all();
-                    }
+                    pending->done();
                 }
                 continue;
             }
@@ -1197,30 +1530,21 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
                 continue;
             }
 
-            {
-                std::lock_guard<std::mutex> lk(pending_mutex);
-                ++pending_tasks;
-            }
+            pending->add();
             const json req_id = req.id;
             try {
-                thread_pool_.enqueue([this, req = std::move(req), session_id, rid, sink,
-                                      &pending_mutex, &pending_cv, &pending_tasks,
-                                      &erase_in_flight]() {
+                thread_pool_.enqueue([this, req = std::move(req), session_id, rid, sink, pending,
+                                      erase_in_flight]() {
                     server_thread_scope worker_scope(this);
                     struct task_guard {
                         const std::string& rid;
-                        decltype(erase_in_flight)& clear_id;
-                        std::mutex& m;
-                        std::condition_variable& cv;
-                        size_t& count;
+                        const decltype(erase_in_flight)& clear_id;
+                        std::shared_ptr<pending_state> p;
                         ~task_guard() {
                             clear_id(rid);
-                            std::lock_guard<std::mutex> lk(m);
-                            if (--count == 0) {
-                                cv.notify_all();
-                            }
+                            p->done();
                         }
-                    } guard{rid, erase_in_flight, pending_mutex, pending_cv, pending_tasks};
+                    } guard{rid, erase_in_flight, pending};
 
                     const json res = process_request(req, session_id, "stdio");
                     if (!res.is_null()) {
@@ -1230,57 +1554,13 @@ void server::start_stdio(std::istream& in, std::ostream& out) {
             } catch (const std::exception& e) {
                 LOG_WARNING("Failed to enqueue stdio request: ", e.what());
                 erase_in_flight(rid);
-                {
-                    std::lock_guard<std::mutex> lk(pending_mutex);
-                    if (--pending_tasks == 0) {
-                        pending_cv.notify_all();
-                    }
-                }
+                pending->done();
                 if (!send_error(req_id, error_code::internal_error, "Server busy")) {
                     break;
                 }
             }
         }
-
-        // If stdout broke, cancel running handlers before waiting for them;
-        // on normal EOF, let already-accepted pipelined requests finish first.
-        if (sink->has_failed()) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            running_ = false;
-        }
-        wait_pending();
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            running_ = false;
-            if (stdio_session_id_ == session_id) {
-                stdio_session_id_.clear();
-                stdio_sink_.reset();
-            }
-        }
-        close_session(session_id);
-        sink->detach();
     }
-
-    // Wait for any shutdown started from a handler or another thread before
-    // returning, so the caller can safely destroy `out` and `this`.
-    std::unique_lock<std::mutex> stop_lock(stop_mutex_);
-    while (true) {
-        stop_cv_.wait(stop_lock, [this] { return !stop_in_progress_; });
-        if (!deferred_stop_thread_.joinable()) {
-            break;
-        }
-        std::thread finished = std::move(deferred_stop_thread_);
-        stop_lock.unlock();
-        finished.join();
-        stop_lock.lock();
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        running_ = false;
-    }
-    started_ = false;
-    stdio_active_ = false;
 }
 
 void server::stop() {
@@ -1357,9 +1637,14 @@ void server::stop_impl() {
 
     // Admission checks and publishing new sessions use this same mutex.
     // is_cancelled() reports true from here on.
+    std::function<void()> wake_stdio;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = false;
+        wake_stdio = stdio_wake_;
+    }
+    if (wake_stdio) {
+        wake_stdio();
     }
     http_server_->stop();
     stop_maintenance_thread();
@@ -1399,6 +1684,13 @@ void server::stop_impl() {
     // what they use once stop() returns, so they must finish first. Nothing
     // can enqueue more: the HTTP workers that do are joined above.
     thread_pool_.wait_idle();
+
+    // Wait for start_stdio() to finish its teardown before stop() returns, so
+    // destroying the server right after stop() cannot race with the stdio loop.
+    {
+        std::unique_lock<std::mutex> lock(stop_mutex_);
+        stdio_done_cv_.wait(lock, [this] { return !stdio_active_; });
+    }
     started_ = false;
     LOG_INFO("MCP server stopped");
 }
