@@ -2986,6 +2986,15 @@ TEST_F(SchemaValidatorTest, IntegersMayBeWrittenAsDoubles) {
     EXPECT_TRUE(seen_.is_number_integer());
     EXPECT_TRUE(accepts({{"items", integer}}, json::array({1.0})));
     EXPECT_TRUE(seen_[0].is_number_integer());
+    for (const char* keyword : {"anyOf", "oneOf"}) { // How generators write a nullable integer.
+        const json nullable = {{keyword, json::array({integer, {{"type", "null"}}})}};
+        EXPECT_TRUE(accepts(nullable, 5.0));
+        EXPECT_TRUE(seen_.is_number_integer()) << seen_;
+        EXPECT_TRUE(accepts(nullable, nullptr));
+        const json object = {{keyword, json::array({{{"type", "null"}}, {{"properties", {{"n", nullable}}}, {"type", "object"}}})}};
+        EXPECT_TRUE(accepts(object, {{"n", 7.0}}));
+        EXPECT_TRUE(seen_["n"].is_number_integer()) << seen_;
+    }
     EXPECT_TRUE(accepts({{"type", "number"}}, 5.0));
     EXPECT_TRUE(seen_.is_number_float()); // Nobody asked for an integer.
 }
@@ -3019,6 +3028,8 @@ TEST_F(SchemaValidatorTest, MultipleOf) {
     EXPECT_TRUE(multiple(4.5, 1.5));
     EXPECT_FALSE(multiple(0.0000000001, 1));
     EXPECT_FALSE(multiple(1000000000000000.5, 1));
+    EXPECT_FALSE(multiple(100000000000000.0625, 1));
+    EXPECT_FALSE(multiple(200000000000000.09375, 1));
     EXPECT_TRUE(multiple(1e308, 0.5));
     EXPECT_FALSE(multiple(1e308, 0.123456789));
     EXPECT_TRUE(multiple(0, 3));
@@ -3035,6 +3046,17 @@ TEST_F(SchemaValidatorTest, NotAnyOfAndOneOfDoNotHideWhatCannotBeChecked) {
         EXPECT_FALSE(accepts({{"oneOf", json::array({true, bad})}}, "x")) << bad;
         EXPECT_FALSE(accepts({{"items", {{"not", bad}}}}, json::array())) << bad;
         EXPECT_NE(std::string::npos, message_.find("unusable input schema")) << message_;
+    }
+    const json string_type = {{"type", "string"}};
+    for (const json& bad : {json::array(), json::array({string_type}), json(5), json(nullptr)}) {
+        EXPECT_FALSE(accepts({{"not", bad}}, "x")) << bad;
+        EXPECT_NE(std::string::npos, message_.find("unusable input schema")) << message_;
+    }
+    for (const char* keyword : {"anyOf", "oneOf"}) {
+        for (const json& bad : {json::array(), string_type}) {
+            EXPECT_FALSE(accepts({{keyword, bad}}, "x")) << keyword << bad;
+            EXPECT_FALSE(accepts({{"not", {{keyword, bad}}}}, "x")) << keyword << bad;
+        }
     }
     EXPECT_TRUE(accepts({{"not", {{"type", "string"}}}}, 1));
     EXPECT_FALSE(accepts({{"not", {{"type", "string"}}}}, "x"));

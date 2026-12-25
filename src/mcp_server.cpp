@@ -254,6 +254,9 @@ bool is_multiple_of(const mcp::json& value, const mcp::json& divisor) {
         return (negative ? 0 - bits : bits) % d.get<uint64_t>() == 0;
     }
     const double x = n.get<double>(), y = d.get<double>();
+    if (!d.is_number_float() && std::trunc(x) != x) {
+        return false; // A fraction is no multiple of an integer, however close.
+    }
     const double quotient = x / y;
     if (!std::isfinite(quotient)) {
         return std::fmod(x, y) == 0;
@@ -743,15 +746,16 @@ std::string unsafe_in_combinators(const mcp::json& schema, const std::string& pa
         if (schema.contains(keyword)) ignored.insert(keyword);
     }
     std::string error;
-    for (const char* keyword : {"not", "anyOf", "oneOf"}) {
+    const auto negated = schema.find("not");
+    if (negated != schema.end() && !schema_is_supported(*negated, path + ".not", error, false)) {
+        return error;
+    }
+    for (const char* keyword : {"anyOf", "oneOf"}) {
         const auto it = schema.find(keyword);
         if (it == schema.end()) continue;
-        if (it->is_array()) {
-            for (const auto& subschema : *it) {
-                if (!schema_is_supported(subschema, path + "." + keyword, error, false)) return error;
-            }
-        } else if (!schema_is_supported(*it, path + "." + keyword, error, false)) {
-            return error;
+        if (!it->is_array() || it->empty()) return path + " has invalid " + keyword + " schema";
+        for (const auto& subschema : *it) {
+            if (!schema_is_supported(subschema, path + "." + keyword, error, false)) return error;
         }
     }
     for (const char* keyword : {"items", "additionalProperties", "not"}) {
@@ -771,6 +775,15 @@ std::string unsafe_in_combinators(const mcp::json& schema, const std::string& pa
     return {};
 }
 
+bool validate_value(const mcp::json& schema, const mcp::json& value, const std::string& path, std::string& error) {
+    try {
+        return validate_schema_type(schema, value, path, error);
+    } catch (const unchecked_value& e) {
+        error = e.what();
+        return false;
+    }
+}
+
 // Gives handlers a real integer where the schema asks for one and the client
 // sent, say, 5.0. The value has passed the schema.
 void convert_integers(const mcp::json& schema, mcp::json& value) {
@@ -788,6 +801,14 @@ void convert_integers(const mcp::json& schema, mcp::json& value) {
     if (all != schema.end()) {
         for (const auto& subschema : *all) convert_integers(subschema, value);
     }
+    for (const char* keyword : {"anyOf", "oneOf"}) {
+        const auto it = schema.find(keyword);
+        if (it == schema.end()) continue;
+        std::string ignored;
+        for (const auto& subschema : *it) {
+            if (validate_value(subschema, value, "", ignored)) convert_integers(subschema, value);
+        }
+    }
     if (value.is_array() && schema.contains("items")) {
         for (auto& item : value) convert_integers(schema["items"], item);
     }
@@ -802,15 +823,6 @@ void convert_integers(const mcp::json& schema, mcp::json& value) {
         } else if (additional != schema.end()) {
             convert_integers(*additional, it.value());
         }
-    }
-}
-
-bool validate_value(const mcp::json& schema, const mcp::json& value, const std::string& path, std::string& error) {
-    try {
-        return validate_schema_type(schema, value, path, error);
-    } catch (const unchecked_value& e) {
-        error = e.what();
-        return false;
     }
 }
 
