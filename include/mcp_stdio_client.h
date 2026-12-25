@@ -14,7 +14,11 @@
 #include "mcp_message.h"
 #include "mcp_tool.h"
 #include "mcp_logger.h"
+#include "mcp_pending_calls.h"
 
+#include <chrono>
+#include <deque>
+#include <optional>
 #include <string>
 #include <map>
 #include <vector>
@@ -43,7 +47,9 @@ class stdio_client : public client {
 public:
     /**
      * @brief Constructor
-     * @param command The command to execute to start the server
+     * @param command The command to execute to start the server. Quote a word
+     *                that contains spaces with "..." or '...'. No shell runs,
+     *                except cmd.exe on Windows, which gets the command as it is.
      * @param env_vars Optional environment variables to set for the server process
      * @param capabilities The capabilities of the client
      */
@@ -163,66 +169,85 @@ public:
     bool is_running() const override;
 
 private:
-    // Start server process
+    // One message for the server's stdin. The id is null unless a caller waits.
+    struct outgoing {
+        std::string text;
+        json id;
+    };
+
+    // Start the server process and the two threads that serve its pipes.
     bool start_server_process();
-    
-    // Stop server process
+
+    // The platform's part of that: sets the process and pipe members.
+    bool spawn_server_process();
+
+    // Stop the process, or clean up after one that exited. Safe to repeat.
     void stop_server_process();
-    
-    // Read thread function
+    void stop_locked();
+
+    // Wait for the process to exit, ending it if it does not. Reaps it.
+    void end_process();
+
+    // Queue a message for the writer thread. Never blocks on the pipe.
+    void send_message(const json& message, const json& id = nullptr);
+
+    // Sole user of the server's stdin, which it closes when it ends.
+    void write_thread_func();
+    bool write_to_server(const std::string& text);
+    bool should_stop_writing();
+
+    // Sole user of the server's stdout.
     void read_thread_func();
-    
+    void handle_line(const std::string& line);
+
     // Send JSON-RPC request
     json send_jsonrpc(const request& req);
-    
+
     // Server command
     std::string command_;
-    
-    // Process ID
-    int process_id_ = -1;
-    
+
+    // Serializes starting and stopping
+    std::mutex lifecycle_mutex_;
+
 #if defined(_WIN32)
-    // Windows platform specific process handle
     HANDLE process_handle_ = NULL;
-    
-    // Standard input/output pipes (Windows)
-    HANDLE stdin_pipe_[2] = {NULL, NULL};
-    HANDLE stdout_pipe_[2] = {NULL, NULL};
+    HANDLE server_stdin_ = NULL;
+    HANDLE server_stdout_ = NULL;
+    std::atomic<DWORD> write_thread_id_{0};
 #else
-    // Standard input pipe (POSIX)
-    int stdin_pipe_[2] = {-1, -1};
-    
-    // Standard output pipe (POSIX)
-    int stdout_pipe_[2] = {-1, -1};
+    int process_id_ = -1;
+    int server_stdin_ = -1;
+    int server_stdout_ = -1;
 #endif
-    
-    // Read thread
+
     std::unique_ptr<std::thread> read_thread_;
-    
-    // Running status
+    std::unique_ptr<std::thread> write_thread_;
+
+    // True while the server can answer
     std::atomic<bool> running_{false};
-    
+    std::atomic<bool> stop_reading_{false};
+
+    // Everything the writer thread shares, under write_mutex_
+    std::mutex write_mutex_;
+    std::condition_variable write_cv_;
+    std::deque<outgoing> outbox_;
+    size_t outbox_bytes_ = 0;
+    bool accept_writes_ = false;
+    bool write_thread_done_ = true;
+    // When set, the writer sends what is queued until then, and ends.
+    std::optional<std::chrono::steady_clock::time_point> write_deadline_;
+
+    pending_calls pending_;
+
     // Client capabilities
     json capabilities_;
-    
+
     // Server capabilities
     json server_capabilities_;
-    
-    // Mutex
+
+    // Guards the two above and env_vars_
     mutable std::mutex mutex_;
-    
-    // Request ID to Promise mapping, used for asynchronous waiting for responses
-    std::map<json, std::promise<json>> pending_requests_;
-    
-    // Response processing mutex
-    std::mutex response_mutex_;
-    
-    // Initialization status
-    std::atomic<bool> initialized_{false};
-    
-    // Initialization condition variable
-    std::condition_variable init_cv_;
-    
+
     // Environment variables
     json env_vars_;
 };

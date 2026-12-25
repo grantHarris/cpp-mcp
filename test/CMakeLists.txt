@@ -23,6 +23,7 @@ FetchContent_MakeAvailable(googletest)
 set(TEST_SOURCES
     mcp_test.cpp
     mcp_lifecycle_test.cpp
+    mcp_stdio_client_test.cpp
     mcp_thread_pool_test.cpp
 )
 
@@ -35,6 +36,13 @@ target_link_libraries(${TEST_PROJECT_NAME} PRIVATE
     gtest_main
     Threads::Threads
 )
+
+# The server that the stdio client tests run
+add_executable(stdio_test_server stdio_test_server.cpp)
+target_link_libraries(stdio_test_server PRIVATE mcp)
+add_dependencies(${TEST_PROJECT_NAME} stdio_test_server)
+target_compile_definitions(${TEST_PROJECT_NAME} PRIVATE
+    STDIO_TEST_SERVER="$<TARGET_FILE:stdio_test_server>")
 
 # Suppress warnings in test code for external library headers
 target_compile_options(${TEST_PROJECT_NAME} PRIVATE -w)

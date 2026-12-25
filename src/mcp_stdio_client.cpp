@@ -11,22 +11,55 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#include <io.h>
+#include <cstring>
 #else
-#include <unistd.h>
+#include <cerrno>
+#include <csignal>
 #include <cstdlib>
-#include <sys/types.h>
-#include <sys/wait.h>
+#include <cstring>
 #include <fcntl.h>
-#include <signal.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
 #endif
 
-#include <cstring>
-#include <sstream>
-#include <iostream>
+#include <algorithm>
 #include <chrono>
+#include <map>
+#include <stdexcept>
+#include <vector>
 
 namespace mcp {
+
+namespace {
+
+using steady = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+// How long a stopping client lets queued messages reach the server, and then
+// how long the server gets to exit by itself and after SIGTERM.
+constexpr milliseconds drain_time{500};
+constexpr milliseconds exit_time{500};
+constexpr milliseconds terminate_time{2000};
+
+// Bounds on memory a stuck or broken server can make the client use.
+constexpr size_t max_queued_bytes = 64 * 1024 * 1024;
+constexpr size_t max_line_bytes = 256 * 1024 * 1024;
+constexpr size_t max_json_depth = 512;
+
+std::string env_value(const json& value) {
+    if (value.is_string()) return value.get<std::string>();
+    if (value.is_number_float()) return std::to_string(value.get<double>());
+    if (value.is_number() || value.is_boolean()) return value.dump();
+    throw std::runtime_error("Environment variables must be strings, numbers or booleans");
+}
+
+} // namespace
 
 stdio_client::stdio_client(const std::string& command, const json& env_vars, const json& capabilities)
     : command_(command), capabilities_(capabilities), env_vars_(env_vars) {
@@ -48,7 +81,7 @@ bool stdio_client::initialize(const std::string& client_name, const std::string&
     
     request req = request::create("initialize", {
         {"protocolVersion", MCP_VERSION},
-        {"capabilities", capabilities_},
+        {"capabilities", get_capabilities()},
         {"clientInfo", {
             {"name", client_name},
             {"version", client_version}
@@ -58,13 +91,21 @@ bool stdio_client::initialize(const std::string& client_name, const std::string&
     try {
         json result = send_jsonrpc(req);
         
-        server_capabilities_ = result["capabilities"];
+        // We speak the older 2024-11-05 too: it differs only in ways that do not
+        // matter to what this client uses.
+        const auto version = result.find("protocolVersion");
+        if (version != result.end() && version->is_string() && *version != "2024-11-05" &&
+            !is_supported_version(version->get<std::string>())) {
+            throw std::runtime_error("Unsupported protocol version " + version->get<std::string>());
+        }
+        
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            server_capabilities_ = result.value("capabilities", json::object());
+        }
         
         request notification = request::create_notification("initialized");
         send_jsonrpc(notification);
-        
-        initialized_ = true;
-        init_cv_.notify_all();
         
         return true;
     } catch (const std::exception& e) {
@@ -120,6 +161,7 @@ void stdio_client::send_notification(const std::string& method, const json& para
 }
 
 json stdio_client::get_server_capabilities() {
+    std::lock_guard<std::mutex> lock(mutex_);
     return server_capabilities_;
 }
 
@@ -159,6 +201,7 @@ std::vector<tool> stdio_client::get_tools() {
 }
 
 json stdio_client::get_capabilities() {
+    std::lock_guard<std::mutex> lock(mutex_);
     return capabilities_;
 }
 
@@ -195,657 +238,648 @@ void stdio_client::set_environment_variables(const json& env_vars) {
         LOG_WARNING("Cannot set environment variables while server is running");
         return;
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     env_vars_ = env_vars;
 }
 
 bool stdio_client::start_server_process() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (running_) {
         LOG_INFO("Server process already running");
         return true;
     }
-    
+    stop_locked(); // An earlier server may have exited by itself.
+
     LOG_INFO("Starting server process: ", command_);
-
-    auto convert_to_string = [](const json& value) -> std::string {
-        if (value.is_string()) {
-            return value.get<std::string>();
-        } else if (value.is_number_integer()) {
-            return std::to_string(value.get<int>());
-        } else if (value.is_number_float()) {
-            return std::to_string(value.get<double>());
-        } else if (value.is_boolean()) {
-            return value.get<bool>() ? "true" : "false";
+    try {
+        if (!spawn_server_process()) {
+            return false;
         }
-        throw std::runtime_error("Unsupported type");
-    };
-    
-#if defined(_WIN32)
-    // Windows implementation
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-    sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = NULL;
-    
-    // Create pipes
-    HANDLE child_stdin_read = NULL;
-    HANDLE child_stdin_write = NULL;
-    HANDLE child_stdout_read = NULL;
-    HANDLE child_stdout_write = NULL;
-    
-    if (!CreatePipe(&child_stdin_read, &child_stdin_write, &sa, 0)) {
-        LOG_ERROR("Failed to create stdin pipe: ", GetLastError());
-        return false;
-    }
-    
-    if (!SetHandleInformation(child_stdin_write, HANDLE_FLAG_INHERIT, 0)) {
-        LOG_ERROR("Failed to set stdin pipe properties: ", GetLastError());
-        CloseHandle(child_stdin_read);
-        CloseHandle(child_stdin_write);
-        return false;
-    }
-    
-    if (!CreatePipe(&child_stdout_read, &child_stdout_write, &sa, 0)) {
-        LOG_ERROR("Failed to create stdout pipe: ", GetLastError());
-        CloseHandle(child_stdin_read);
-        CloseHandle(child_stdin_write);
-        return false;
-    }
-    
-    if (!SetHandleInformation(child_stdout_read, HANDLE_FLAG_INHERIT, 0)) {
-        LOG_ERROR("Failed to set stdout pipe properties: ", GetLastError());
-        CloseHandle(child_stdin_read);
-        CloseHandle(child_stdin_write);
-        CloseHandle(child_stdout_read);
-        CloseHandle(child_stdout_write);
-        return false;
-    }
-    
-    // Prepare process startup info
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    
-    ZeroMemory(&si, sizeof(STARTUPINFOA));
-    si.cb = sizeof(STARTUPINFOA);
-    si.hStdInput = child_stdin_read;
-    si.hStdOutput = child_stdout_write;
-    si.hStdError = child_stdout_write;
-    si.dwFlags |= STARTF_USESTDHANDLES;
-    
-    ZeroMemory(&pi, sizeof(PROCESS_INFORMATION));
-    
-    // Add custom environment variables
-    if (!env_vars_.empty()) {
-        for (const auto& [key, value] : env_vars_.items()) {
-            std::string env_var_value = convert_to_string(value);
-            SetEnvironmentVariableA(key.c_str(), env_var_value.c_str());
+        {
+            std::lock_guard<std::mutex> write_lock(write_mutex_);
+            outbox_.clear();
+            outbox_bytes_ = 0;
+            write_deadline_.reset();
+            accept_writes_ = true;
         }
-    }
-
-    std::string cmd_line = "cmd.exe /c " + command_;
-
-    char* cmd_line_ptr = _strdup(cmd_line.c_str());
-    
-    // Create child process
-    BOOL success = CreateProcessA(
-        NULL,                                                 // Application name
-        cmd_line_ptr,                                         // Command line
-        NULL,                                                 // Process security attributes
-        NULL,                                                 // Thread security attributes
-        TRUE,                                                 // Inherit handles
-        CREATE_NO_WINDOW,                                     // Creation flags
-        NULL,                                                 // Environment variables
-        NULL,                                                 // Current directory
-        &si,                                                  // Startup info
-        &pi                                                   // Process info
-    );
-
-    free(cmd_line_ptr);
-    
-    if (!success) {
-        LOG_ERROR("Failed to create process: ", GetLastError());
-        CloseHandle(child_stdin_read);
-        CloseHandle(child_stdin_write);
-        CloseHandle(child_stdout_read);
-        CloseHandle(child_stdout_write);
+        stop_reading_ = false;
+        pending_.open();
+        running_ = true;
+        read_thread_ = std::make_unique<std::thread>(&stdio_client::read_thread_func, this);
+        write_thread_done_ = false;
+        try {
+            write_thread_ = std::make_unique<std::thread>(&stdio_client::write_thread_func, this);
+        } catch (...) {
+            write_thread_done_ = true;
+            throw;
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("Failed to start server process: ", e.what());
+        stop_locked();
         return false;
     }
-    
-    // Close unnecessary handles
-    CloseHandle(child_stdin_read);
-    CloseHandle(child_stdout_write);
-    CloseHandle(pi.hThread);
-    
-    // Save process info
-    process_id_ = pi.dwProcessId;
-    process_handle_ = pi.hProcess;
-    stdin_pipe_[0] = NULL;
-    stdin_pipe_[1] = child_stdin_write;
-    stdout_pipe_[0] = child_stdout_read;
-    stdout_pipe_[1] = NULL;
-    
-    // Set non-blocking mode
-    DWORD mode = PIPE_NOWAIT;
-    DWORD timeout = 100; // milliseconds
-    SetNamedPipeHandleState(stdout_pipe_[0], &mode, NULL, &timeout);
-    
-#else
-    // POSIX implementation
-    // Create pipes
-    if (pipe(stdin_pipe_) == -1) {
-        LOG_ERROR("Failed to create stdin pipe: ", strerror(errno));
-        return false;
-    }
-    
-    if (pipe(stdout_pipe_) == -1) {
-        LOG_ERROR("Failed to create stdout pipe: ", strerror(errno));
-        close(stdin_pipe_[0]);
-        close(stdin_pipe_[1]);
-        return false;
-    }
-    
-    // Create child process
-    process_id_ = fork();
-    
-    if (process_id_ == -1) {
-        LOG_ERROR("Failed to fork process: ", strerror(errno));
-        close(stdin_pipe_[0]);
-        close(stdin_pipe_[1]);
-        close(stdout_pipe_[0]);
-        close(stdout_pipe_[1]);
-        return false;
-    }
-    
-    if (process_id_ == 0) {
-        // Child process
-        
-        // Set environment variables
-        if (!env_vars_.empty()) {
-            for (const auto& [key, value] : env_vars_.items()) {
-                std::string env_var_value = convert_to_string(value);
-                if (setenv(key.c_str(), env_var_value.c_str(), 1) != 0) {
-                    LOG_ERROR("Failed to set environment variable: ", key);
-                }
-            }
-        }
-        
-        // Close unnecessary pipe ends
-        close(stdin_pipe_[1]);  // Close write end
-        close(stdout_pipe_[0]); // Close read end
-        
-        // Redirect standard input/output
-        if (dup2(stdin_pipe_[0], STDIN_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdin: ", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        
-        if (dup2(stdout_pipe_[1], STDOUT_FILENO) == -1) {
-            LOG_ERROR("Failed to redirect stdout: ", strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-        
-        // Close already redirected file descriptors
-        close(stdin_pipe_[0]);
-        close(stdout_pipe_[1]);
-        
-        // Set non-blocking mode
-        // int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        // fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-        
-        // Execute command
-        std::vector<std::string> args;
-        std::istringstream iss(command_);
-        std::string arg;
-        
-        while (iss >> arg) {
-            args.push_back(arg);
-        }
-        
-        std::vector<char*> c_args;
-        for (auto& a : args) {
-            c_args.push_back(const_cast<char*>(a.c_str()));
-        }
-        c_args.push_back(nullptr);
-        
-        execvp(c_args[0], c_args.data());
-        
-        // If execvp returns, it means an error occurred
-        LOG_ERROR("Failed to execute command: ", strerror(errno));
-        exit(EXIT_FAILURE);
-    }
-    
-    // Parent process
-    
-    // Close unnecessary pipe ends
-    close(stdin_pipe_[0]);  // Close read end
-    close(stdout_pipe_[1]); // Close write end
-    
-    // Set non-blocking mode
-    int flags = fcntl(stdout_pipe_[0], F_GETFL, 0);
-    fcntl(stdout_pipe_[0], F_SETFL, flags | O_NONBLOCK);
-    
-    // Check if process is still running
-    int status;
-    pid_t result = waitpid(process_id_, &status, WNOHANG);
-    
-    if (result == process_id_) {
-        LOG_ERROR("Server process exited immediately with status: ", WEXITSTATUS(status));
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
-        close(stdin_pipe_[1]);
-        close(stdout_pipe_[0]);
-        
-        return false;
-    } else if (result == -1) {
-        LOG_ERROR("Failed to check process status: ", strerror(errno));
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
-        close(stdin_pipe_[1]);
-        close(stdout_pipe_[0]);
-        
-        return false;
-    }
-#endif
-    
-    running_ = true;
-    
-    // Start read thread
-    read_thread_ = std::make_unique<std::thread>(&stdio_client::read_thread_func, this);
-    
-    // Wait for a while to ensure process starts
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    
-#if defined(_WIN32)
-    // Check if process is still running
-    DWORD exit_code;
-    if (GetExitCodeProcess(process_handle_, &exit_code) && exit_code != STILL_ACTIVE) {
-        LOG_ERROR("Server process exited immediately with status: ", exit_code);
-        running_ = false;
-        
-        if (read_thread_ && read_thread_->joinable()) {
-            read_thread_->join();
-        }
-        
-        CloseHandle(stdin_pipe_[1]);
-        CloseHandle(stdout_pipe_[0]);
-        CloseHandle(process_handle_);
-        
-        return false;
-    }
-#endif
-    
-    LOG_INFO("Server process started successfully, PID: ", process_id_);
+    LOG_INFO("Server process started");
     return true;
 }
 
 void stdio_client::stop_server_process() {
-    if (!running_) {
-        return;
-    }
-    
-    LOG_INFO("Stopping server process...");
-    
-    running_ = false;
-    
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    stop_locked();
+}
+
 #if defined(_WIN32)
-    // Windows implementation
-    // Close pipes
-    if (stdin_pipe_[1] != NULL) {
-        CloseHandle(stdin_pipe_[1]);
-        stdin_pipe_[1] = NULL;
+
+namespace {
+
+struct handle_closer {
+    HANDLE handle = NULL;
+    ~handle_closer() {
+        if (handle != NULL && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
     }
-    
-    if (stdout_pipe_[0] != NULL) {
-        CloseHandle(stdout_pipe_[0]);
-        stdout_pipe_[0] = NULL;
+    HANDLE release() {
+        HANDLE result = handle;
+        handle = NULL;
+        return result;
     }
-    
-    // Wait for read thread to finish
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
+};
+
+void close_pipe(HANDLE& pipe) {
+    if (pipe != NULL) CloseHandle(pipe);
+    pipe = NULL;
+}
+
+struct ignore_case {
+    bool operator()(const std::string& a, const std::string& b) const {
+        return _stricmp(a.c_str(), b.c_str()) < 0;
     }
-    
-    // Terminate process
-    if (process_handle_ != NULL) {
-        LOG_INFO("Terminating process: ", process_id_);
-        TerminateProcess(process_handle_, 0);
-        
-        // Wait for process to finish
-        WaitForSingleObject(process_handle_, 2000);
-        
-        DWORD exit_code;
-        if (GetExitCodeProcess(process_handle_, &exit_code) && exit_code == STILL_ACTIVE) {
-            // Process is still running, force termination
-            LOG_WARNING("Process did not terminate, forcing termination");
-            TerminateProcess(process_handle_, 1);
-            WaitForSingleObject(process_handle_, 1000);
-        }
-        
-        CloseHandle(process_handle_);
-        process_handle_ = NULL;
-        process_id_ = -1;
-    }
-#else
-    // POSIX implementation
-    // Close pipes
-    if (stdin_pipe_[1] != -1) {
-        close(stdin_pipe_[1]);
-        stdin_pipe_[1] = -1;
-    }
-    
-    if (stdout_pipe_[0] != -1) {
-        close(stdout_pipe_[0]);
-        stdout_pipe_[0] = -1;
-    }
-    
-    // Wait for read thread to finish
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
-    }
-    
-    // Terminate process
-    if (process_id_ > 0) {
-        LOG_INFO("Sending SIGTERM to process: ", process_id_);
-        kill(process_id_, SIGTERM);
-        
-        // Wait for process to finish
-        int status;
-        pid_t result = waitpid(process_id_, &status, WNOHANG);
-        
-        if (result == 0) {
-            // Process is still running, wait for a while
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-            
-            result = waitpid(process_id_, &status, WNOHANG);
-            
-            if (result == 0) {
-                // Process is still running, force termination
-                LOG_WARNING("Process did not terminate, sending SIGKILL");
-                kill(process_id_, SIGKILL);
-                waitpid(process_id_, &status, 0);
+};
+
+// Our environment with `overrides` applied, as CreateProcess takes it.
+std::vector<char> environment_block(const json& overrides) {
+    std::map<std::string, std::string, ignore_case> variables;
+    if (char* own = GetEnvironmentStringsA()) {
+        for (const char* entry = own; *entry; entry += std::strlen(entry) + 1) {
+            const std::string text = entry;
+            const auto equals = text.find('=', 1); // Names like "=C:" start with one.
+            if (equals != std::string::npos) {
+                variables[text.substr(0, equals)] = text.substr(equals + 1);
             }
         }
-        
-        process_id_ = -1;
+        FreeEnvironmentStringsA(own);
+    }
+    for (const auto& [key, value] : overrides.items()) {
+        variables[key] = env_value(value);
+    }
+    std::vector<char> block;
+    for (const auto& [key, value] : variables) {
+        const std::string entry = key + "=" + value;
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back('\0');
+    }
+    if (block.empty()) block.push_back('\0');
+    block.push_back('\0');
+    return block;
+}
+
+} // namespace
+
+bool stdio_client::spawn_server_process() {
+    std::vector<char> environment;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        environment = environment_block(env_vars_);
+    }
+
+    SECURITY_ATTRIBUTES inheritable = {sizeof(SECURITY_ATTRIBUTES), NULL, TRUE};
+    handle_closer child_stdin, our_stdin, our_stdout, child_stdout, child_stderr;
+    if (!CreatePipe(&child_stdin.handle, &our_stdin.handle, &inheritable, 0) ||
+        !SetHandleInformation(our_stdin.handle, HANDLE_FLAG_INHERIT, 0) ||
+        !CreatePipe(&our_stdout.handle, &child_stdout.handle, &inheritable, 0) ||
+        !SetHandleInformation(our_stdout.handle, HANDLE_FLAG_INHERIT, 0)) {
+        LOG_ERROR("Failed to create pipes: ", GetLastError());
+        return false;
+    }
+
+    // The server's stderr is for its logs. In stdout they would break messages.
+    const HANDLE own_stderr = GetStdHandle(STD_ERROR_HANDLE);
+    if (own_stderr == NULL || own_stderr == INVALID_HANDLE_VALUE ||
+        !DuplicateHandle(GetCurrentProcess(), own_stderr, GetCurrentProcess(), &child_stderr.handle,
+                         0, TRUE, DUPLICATE_SAME_ACCESS)) {
+        child_stderr.handle = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                          &inheritable, OPEN_EXISTING, 0, NULL);
+    }
+
+    STARTUPINFOA startup;
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = child_stdin.handle;
+    startup.hStdOutput = child_stdout.handle;
+    startup.hStdError = child_stderr.handle;
+    PROCESS_INFORMATION process;
+    ZeroMemory(&process, sizeof(process));
+
+    std::string command_line = "cmd.exe /c " + command_;
+    if (!CreateProcessA(NULL, &command_line[0], NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                        environment.data(), NULL, &startup, &process)) {
+        LOG_ERROR("Failed to create process: ", GetLastError());
+        return false;
+    }
+    CloseHandle(process.hThread);
+    process_handle_ = process.hProcess;
+    server_stdin_ = our_stdin.release();
+    server_stdout_ = our_stdout.release();
+
+    DWORD mode = PIPE_NOWAIT; // So that the read thread can stop.
+    SetNamedPipeHandleState(server_stdout_, &mode, NULL, NULL);
+    return true;
+}
+
+void stdio_client::end_process() {
+    if (process_handle_ == NULL) {
+        return;
+    }
+    if (WaitForSingleObject(process_handle_, static_cast<DWORD>(exit_time.count())) != WAIT_OBJECT_0) {
+        TerminateProcess(process_handle_, 1);
+        WaitForSingleObject(process_handle_, static_cast<DWORD>(terminate_time.count()));
+    }
+    CloseHandle(process_handle_);
+    process_handle_ = NULL;
+}
+
+bool stdio_client::write_to_server(const std::string& text) {
+    size_t sent = 0;
+    while (sent < text.size()) {
+        // Blocks while the pipe is full; stop_locked() cancels it.
+        DWORD count = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(text.size() - sent, 65536));
+        if (should_stop_writing() || !WriteFile(server_stdin_, text.data() + sent, chunk, &count, NULL)) {
+            return false;
+        }
+        sent += count;
+    }
+    return true;
+}
+
+#else
+
+namespace {
+
+void close_pipe(int& fd) {
+    if (fd != -1) close(fd);
+    fd = -1;
+}
+
+struct fd_closer {
+    int fd = -1;
+    ~fd_closer() { close_pipe(fd); }
+    int release() {
+        const int result = fd;
+        fd = -1;
+        return result;
+    }
+};
+
+// Makes a pipe that other programs do not inherit. Both ends are above the
+// standard descriptors, which may be free if the application closed its own.
+bool make_pipe(fd_closer& read_end, fd_closer& write_end) {
+    int fds[2];
+#if defined(__APPLE__)
+    // There is no pipe2() here. A program started by another thread at this
+    // moment can inherit these; our own spawn flags protect only our servers.
+    if (pipe(fds) != 0) return false;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#else
+    if (pipe2(fds, O_CLOEXEC) != 0) return false;
+#endif
+    fd_closer* ends[2] = {&read_end, &write_end};
+    for (int i = 0; i < 2; ++i) {
+        ends[i]->fd = fds[i];
+    }
+    for (fd_closer* end : ends) {
+        if (end->fd > STDERR_FILENO) continue;
+        const int moved = fcntl(end->fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved == -1) return false;
+        close(end->fd);
+        end->fd = moved;
+    }
+    return true;
+}
+
+// Splits a command into words at spaces. Quotes keep a word together, and
+// inside double quotes a backslash escapes a double quote or a backslash.
+std::vector<std::string> split_command(const std::string& command) {
+    std::vector<std::string> words;
+    std::string word;
+    bool in_word = false;
+    char quote = 0;
+    for (size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (quote) {
+            if (c == quote) {
+                quote = 0;
+            } else if (quote == '"' && c == '\\' && i + 1 < command.size() &&
+                       (command[i + 1] == '"' || command[i + 1] == '\\')) {
+                word += command[++i];
+            } else {
+                word += c;
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            in_word = true;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (in_word) words.push_back(std::move(word));
+            word.clear();
+            in_word = false;
+        } else {
+            word += c;
+            in_word = true;
+        }
+    }
+    if (quote) throw std::runtime_error("The server command has an open quote");
+    if (in_word) words.push_back(std::move(word));
+    if (words.empty()) throw std::runtime_error("The server command is empty");
+    return words;
+}
+
+std::map<std::string, std::string> child_environment(const json& overrides) {
+    std::map<std::string, std::string> variables;
+#if defined(__APPLE__)
+    char** own = *_NSGetEnviron();
+#else
+    char** own = environ;
+#endif
+    for (; own && *own; ++own) {
+        const std::string text = *own;
+        const auto equals = text.find('=');
+        if (equals != std::string::npos) {
+            variables.emplace(text.substr(0, equals), text.substr(equals + 1));
+        }
+    }
+    for (const auto& [key, value] : overrides.items()) {
+        variables[key] = env_value(value);
+    }
+    return variables;
+}
+
+// Finds a program the way execvp() does, but in the PATH that the server gets.
+std::string find_program(const std::string& name, const std::map<std::string, std::string>& environment) {
+    if (name.find('/') != std::string::npos) {
+        return name;
+    }
+    const auto it = environment.find("PATH");
+    const std::string path = it != environment.end() ? it->second : "/usr/bin:/bin";
+    for (size_t start = 0; start <= path.size();) {
+        const size_t end = std::min(path.find(':', start), path.size());
+        const std::string directory = path.substr(start, end - start);
+        const std::string candidate = (directory.empty() ? "." : directory) + "/" + name;
+        struct stat info;
+        if (stat(candidate.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+            access(candidate.c_str(), X_OK) == 0) {
+            return candidate;
+        }
+        start = end + 1;
+    }
+    throw std::runtime_error("Command not found: " + name);
+}
+
+std::vector<char*> c_strings(std::vector<std::string>& strings) {
+    std::vector<char*> result;
+    for (auto& string : strings) result.push_back(&string[0]);
+    result.push_back(nullptr);
+    return result;
+}
+
+} // namespace
+
+bool stdio_client::spawn_server_process() {
+    auto words = split_command(command_);
+    std::map<std::string, std::string> variables;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        variables = child_environment(env_vars_);
+    }
+    const std::string program = find_program(words[0], variables);
+    std::vector<std::string> assignments;
+    for (const auto& [key, value] : variables) assignments.push_back(key + "=" + value);
+
+    fd_closer child_stdin, our_stdin, our_stdout, child_stdout;
+    if (!make_pipe(child_stdin, our_stdin) || !make_pipe(our_stdout, child_stdout)) {
+        LOG_ERROR("Failed to create pipes: ", std::strerror(errno));
+        return false;
+    }
+    fcntl(our_stdin.fd, F_SETFL, fcntl(our_stdin.fd, F_GETFL, 0) | O_NONBLOCK);
+    fcntl(our_stdout.fd, F_SETFL, fcntl(our_stdout.fd, F_GETFL, 0) | O_NONBLOCK);
+#if defined(F_SETNOSIGPIPE)
+    fcntl(our_stdin.fd, F_SETNOSIGPIPE, 1);
+#endif
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawnattr_init(&attributes);
+    posix_spawn_file_actions_adddup2(&actions, child_stdin.fd, STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, child_stdout.fd, STDOUT_FILENO);
+#if defined(__APPLE__)
+    // The server gets its standard descriptors and nothing else of ours.
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (fcntl(STDERR_FILENO, F_GETFD) != -1) {
+        posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
     }
 #endif
-    
-    LOG_INFO("Server process stopped");
+
+    auto environment = c_strings(assignments);
+    auto arguments = c_strings(words);
+    pid_t pid = -1;
+    int failure = posix_spawn(&pid, program.c_str(), &actions, &attributes, arguments.data(), environment.data());
+    if (failure == ENOEXEC) {
+        // A script without a "#!" line. Like execvp(), leave it to the shell.
+        words[0] = program;
+        words.insert(words.begin(), "sh");
+        arguments = c_strings(words);
+        failure = posix_spawn(&pid, "/bin/sh", &actions, &attributes, arguments.data(), environment.data());
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    if (failure != 0) {
+        LOG_ERROR("Failed to run ", program, ": ", std::strerror(failure));
+        return false;
+    }
+    process_id_ = pid;
+    server_stdin_ = our_stdin.release();
+    server_stdout_ = our_stdout.release();
+    return true;
+}
+
+void stdio_client::end_process() {
+    if (process_id_ <= 0) {
+        return;
+    }
+    // Also true if someone else reaped it, or the application ignores SIGCHLD.
+    const auto exits_within = [this](milliseconds limit) {
+        const auto deadline = steady::now() + limit;
+        while (true) {
+            int status;
+            const pid_t result = waitpid(process_id_, &status, WNOHANG);
+            if (result == process_id_ || (result == -1 && errno != EINTR)) return true;
+            if (steady::now() >= deadline) return false;
+            std::this_thread::sleep_for(milliseconds(5));
+        }
+    };
+    if (!exits_within(exit_time)) {
+        kill(process_id_, SIGTERM);
+        if (!exits_within(terminate_time)) {
+            LOG_WARNING("Server process did not terminate, sending SIGKILL");
+            kill(process_id_, SIGKILL);
+            exits_within(terminate_time);
+        }
+    }
+    process_id_ = -1;
+}
+
+bool stdio_client::write_to_server(const std::string& text) {
+    size_t sent = 0;
+    while (sent < text.size()) {
+        if (should_stop_writing()) {
+            return false;
+        }
+        const ssize_t count = write(server_stdin_, text.data() + sent, text.size() - sent);
+        if (count > 0) {
+            sent += static_cast<size_t>(count);
+        } else if (count == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd ready = {server_stdin_, POLLOUT, 0};
+            poll(&ready, 1, 20);
+        } else if (count == -1 && errno != EINTR) {
+            LOG_ERROR("Failed to write to server: ", std::strerror(errno));
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif
+
+void stdio_client::stop_locked() {
+    // Let queued messages out first. The read thread still runs meanwhile, or
+    // a server busy writing to us would never get to read them.
+    {
+        std::unique_lock<std::mutex> lock(write_mutex_);
+        accept_writes_ = false;
+        const auto deadline = steady::now() + drain_time;
+        if (!write_deadline_) write_deadline_ = deadline;
+        write_cv_.notify_all();
+        while (!write_cv_.wait_for(lock, milliseconds(20), [this] { return write_thread_done_; })) {
+#if defined(_WIN32)
+            const DWORD id = write_thread_id_;
+            if (steady::now() >= *write_deadline_ && id != 0) {
+                if (HANDLE thread = OpenThread(THREAD_TERMINATE, FALSE, id)) {
+                    CancelSynchronousIo(thread);
+                    CloseHandle(thread);
+                }
+            }
+#endif
+        }
+    }
+    if (write_thread_) write_thread_->join();
+    write_thread_.reset();
+    close_pipe(server_stdin_);
+
+    stop_reading_ = true;
+    if (read_thread_) read_thread_->join();
+    read_thread_.reset();
+    close_pipe(server_stdout_);
+
+    running_ = false;
+    end_process();
+}
+
+bool stdio_client::should_stop_writing() {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    return write_deadline_ && steady::now() >= *write_deadline_;
+}
+
+void stdio_client::write_thread_func() {
+#if defined(_WIN32)
+    write_thread_id_ = GetCurrentThreadId();
+#else
+    // Writing to a server that has exited raises SIGPIPE in this thread, which
+    // would end the application. Blocked, it goes away with the thread.
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+#endif
+
+    std::unique_lock<std::mutex> lock(write_mutex_);
+    while (true) {
+        write_cv_.wait(lock, [this] { return !outbox_.empty() || write_deadline_; });
+        if (outbox_.empty()) {
+            break;
+        }
+        outgoing message = std::move(outbox_.front());
+        outbox_.pop_front();
+        lock.unlock();
+        const bool written = write_to_server(message.text);
+        lock.lock();
+        outbox_bytes_ -= message.text.size();
+        if (!written) {
+            // The rest cannot be sent either. Answers to what was sent may still
+            // come, so only the callers of the unsent requests are told.
+            accept_writes_ = false;
+            std::deque<outgoing> unsent;
+            unsent.swap(outbox_);
+            outbox_bytes_ = 0;
+            unsent.push_front(std::move(message));
+            lock.unlock();
+            for (const auto& lost : unsent) {
+                if (!lost.id.is_null()) pending_.fail(lost.id, "Failed to write to the server");
+            }
+            lock.lock();
+            break;
+        }
+    }
+    accept_writes_ = false;
+    close_pipe(server_stdin_); // Tells the server that we are done.
+#if defined(_WIN32)
+    write_thread_id_ = 0;
+#endif
+    write_thread_done_ = true;
+    write_cv_.notify_all();
+}
+
+void stdio_client::send_message(const json& message, const json& id) {
+    std::string text = message.dump() + "\n";
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (!accept_writes_) {
+        throw mcp_exception(error_code::internal_error, "Server process not running");
+    }
+    if (!outbox_.empty() && outbox_bytes_ + text.size() > max_queued_bytes) {
+        throw mcp_exception(error_code::internal_error, "The server is not reading its input");
+    }
+    outbox_bytes_ += text.size();
+    outbox_.push_back({std::move(text), id});
+    write_cv_.notify_all();
 }
 
 void stdio_client::read_thread_func() {
-    LOG_INFO("Read thread started");
-    
-    const int buffer_size = 4096;
-    char buffer[buffer_size];
-    std::string data_buffer;
-    
+    std::vector<char> buffer(65536);
+    std::string data;
+    size_t scanned = 0; // How much of `data` is known to hold no newline.
+
+    while (!stop_reading_) {
+        size_t count = 0;
 #if defined(_WIN32)
-    // Windows implementation
-    DWORD bytes_read;
-    int retry_count = 0;
-    
-    // Give the process some startup time (similar to UNIX implementation)
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    
-    while (running_) {
-        // Read data
-        BOOL success = ReadFile(stdout_pipe_[0], buffer, buffer_size - 1, &bytes_read, NULL);
-        
-        if (success && bytes_read > 0) {
-            // Successfully read data
-            retry_count = 0;  // Reset retry count
-            buffer[bytes_read] = '\0';
-            data_buffer.append(buffer, bytes_read);
-            
-            // Process complete JSON-RPC message
-            size_t pos = 0;
-            while ((pos = data_buffer.find('\n')) != std::string::npos) {
-                std::string line = data_buffer.substr(0, pos);
-                data_buffer.erase(0, pos + 1);
-                
-                if (!line.empty()) {
-                    try {
-                        json message = json::parse(line);
-                        
-                        if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
-                                // This is a response
-                                json id = message["id"];
-                                
-                                std::lock_guard<std::mutex> lock(response_mutex_);
-                                auto it = pending_requests_.find(id);
-                                
-                                if (it != pending_requests_.end()) {
-                                    if (message.contains("result")) {
-                                        it->second.set_value(message["result"]);
-                                    } else if (message.contains("error")) {
-                                        json error_result = {
-                                            {"isError", true},
-                                            {"error", message["error"]}
-                                        };
-                                        it->second.set_value(error_result);
-                                    } else {
-                                        it->second.set_value(json::object());
-                                    }
-                                    
-                                    pending_requests_.erase(it);
-                                } else {
-                                    LOG_WARNING("Received response for unknown request ID: ", id);
-                                }
-                            } else if (message.contains("method")) {
-                                // This is a request or notification
-                                LOG_INFO("Received request/notification: ", message["method"]);
-                                // Currently not handling requests from the server
-                            }
-                        }
-                    } catch (const json::exception& e) {
-                        LOG_INFO("message: ", line);
-                    }
-                }
-            }
-        } else if (!success) {
-            DWORD error = GetLastError();
-            
-            if (error == ERROR_BROKEN_PIPE) {
-                // The pipe is closed - check if the process is still running
-                DWORD exit_code;
-                if (GetExitCodeProcess(process_handle_, &exit_code) && exit_code != STILL_ACTIVE) {
-                    LOG_WARNING("Service process exited, exit code: ", exit_code);
-                    break;
-                }
-                
-                // The pipe is closed but the process is still running - it might be a temporary state
-                retry_count++;
-                if (retry_count > 5) {
-                    LOG_ERROR("The pipe is closed but the process is still running, retry count has reached the limit");
-                    break;
-                }
-                
-                // Retry after a short delay
-                std::this_thread::sleep_for(std::chrono::milliseconds(50 * retry_count));
-            } else if (error == ERROR_NO_DATA) {
-                // Simulate UNIX's EAGAIN/EWOULDBLOCK behavior
-                // The pipe is temporarily empty - this is normal for non-blocking mode
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            } else if (error != ERROR_IO_PENDING) {
-                // Other errors, log and retry
-                LOG_ERROR("Error reading from pipe: ", error);
-                retry_count++;
-                
-                if (retry_count > 10) {
-                    LOG_ERROR("Read error retry count has reached the limit, exiting read loop");
-                    break;
-                }
-                
-                std::this_thread::sleep_for(std::chrono::milliseconds(20 * retry_count));
-            } else {
-                // IO_PENDING is the normal state for asynchronous IO
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-        } else {
-            // ReadFile successfully but no data - similar to reading 0 bytes but not EOF on UNIX
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        DWORD bytes_read = 0;
+        if (ReadFile(server_stdout_, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read, NULL)) {
+            count = bytes_read;
+        } else if (GetLastError() != ERROR_NO_DATA) {
+            break; // ERROR_BROKEN_PIPE: the server closed its end.
         }
-        
-        // Periodically check if the process is still running (similar to UNIX's waitpid check)
-        if (retry_count > 3) {
-            DWORD exit_code;
-            if (GetExitCodeProcess(process_handle_, &exit_code) && exit_code != STILL_ACTIVE) {
-                LOG_WARNING("Service process exited, exit code: ", exit_code);
-                break;
-            }
+        if (count == 0) {
+            std::this_thread::sleep_for(milliseconds(10));
+            continue;
         }
-    }
 #else
-    // POSIX implementation
-    while (running_) {
-        // Read data
-        ssize_t bytes_read = read(stdout_pipe_[0], buffer, buffer_size - 1);
-        
-        if (bytes_read > 0) {
-            buffer[bytes_read] = '\0';
-            data_buffer.append(buffer, bytes_read);
-            
-            // Process complete JSON-RPC message
-            size_t pos = 0;
-            while ((pos = data_buffer.find('\n')) != std::string::npos) {
-                std::string line = data_buffer.substr(0, pos);
-                data_buffer.erase(0, pos + 1);
-                
-                if (!line.empty()) {
-                    try {
-                        json message = json::parse(line);
-                        
-                        if (message.contains("jsonrpc") && message["jsonrpc"] == "2.0") {
-                            if (message.contains("id") && !message["id"].is_null()) {
-                                // This is a response
-                                json id = message["id"];
-                                
-                                std::lock_guard<std::mutex> lock(response_mutex_);
-                                auto it = pending_requests_.find(id);
-                                
-                                if (it != pending_requests_.end()) {
-                                    if (message.contains("result")) {
-                                        it->second.set_value(message["result"]);
-                                    } else if (message.contains("error")) {
-                                        json error_result = {
-                                            {"isError", true},
-                                            {"error", message["error"]}
-                                        };
-                                        it->second.set_value(error_result);
-                                    } else {
-                                        it->second.set_value(json::object());
-                                    }
-                                    
-                                    pending_requests_.erase(it);
-                                } else {
-                                    LOG_WARNING("Received response for unknown request ID: ", id);
-                                }
-                            } else if (message.contains("method")) {
-                                // This is a request or notification
-                                LOG_INFO("Received request/notification: ", message["method"]);
-                                // Currently not handling requests from the server
-                            }
-                        }
-                    } catch (const json::exception& e) {
-                        LOG_INFO("message: ", line);
-                    }
-                }
-            }
-        } else if (bytes_read == 0) {
-            // Pipe is closed
-            LOG_WARNING("Pipe closed by server");
+        const ssize_t bytes_read = read(server_stdout_, buffer.data(), buffer.size());
+        if (bytes_read == 0) {
             break;
-        } else if (bytes_read == -1) {
+        }
+        if (bytes_read == -1) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // No data to read in non-blocking mode
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            } else {
-                LOG_ERROR("Error reading from pipe: ", strerror(errno));
+                pollfd ready = {server_stdout_, POLLIN, 0};
+                poll(&ready, 1, 20);
+            } else if (errno != EINTR) {
+                LOG_ERROR("Error reading from server: ", std::strerror(errno));
                 break;
             }
+            continue;
+        }
+        count = static_cast<size_t>(bytes_read);
+#endif
+        data.append(buffer.data(), count);
+        size_t start = 0;
+        for (size_t end; (end = data.find('\n', std::max(start, scanned))) != std::string::npos; start = end + 1) {
+            handle_line(data.substr(start, end - start));
+        }
+        data.erase(0, start);
+        scanned = data.size();
+        if (scanned > max_line_bytes) {
+            LOG_ERROR("Closing: the server sent a message larger than ", max_line_bytes, " bytes");
+            break;
         }
     }
-#endif
-    
+
+    // No answer can come any more.
+    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        accept_writes_ = false;
+        write_deadline_ = steady::now();
+        write_cv_.notify_all();
+    }
+    pending_.close("Server process closed its output");
     LOG_INFO("Read thread stopped");
 }
 
-json stdio_client::send_jsonrpc(const request& req) {
-    if (!running_) {
-        throw mcp_exception(error_code::internal_error, "Server process not running");
-    }
-    
-    json req_json = req.to_json();
-    std::string req_str = req_json.dump() + "\n";
-    
-#if defined(_WIN32)
-    // Windows implementation
-    DWORD bytes_written;
-    BOOL success = WriteFile(stdin_pipe_[1], req_str.c_str(), static_cast<DWORD>(req_str.size()), &bytes_written, NULL);
-    
-    if (!success || bytes_written != static_cast<DWORD>(req_str.size())) {
-        LOG_ERROR("Failed to write complete request: ", GetLastError());
-        throw mcp_exception(error_code::internal_error, "Failed to write to pipe");
-    }
-#else
-    // POSIX implementation
-    ssize_t bytes_written = write(stdin_pipe_[1], req_str.c_str(), req_str.size());
-    
-    if (bytes_written != static_cast<ssize_t>(req_str.size())) {
-        LOG_ERROR("Failed to write complete request: ", strerror(errno));
-        throw mcp_exception(error_code::internal_error, "Failed to write to pipe");
-    }
-#endif
-    
-    // If this is a notification, no need to wait for a response
-    if (req.is_notification()) {
-        return json::object();
-    }
-    
-    // Create Promise and Future
-    std::promise<json> response_promise;
-    std::future<json> response_future = response_promise.get_future();
-    
-    {
-        std::lock_guard<std::mutex> lock(response_mutex_);
-        pending_requests_[req.id] = std::move(response_promise);
-    }
-    
-    // Wait for response, set timeout
-    const auto timeout = std::chrono::seconds(60);
-    auto status = response_future.wait_for(timeout);
-    
-    if (status == std::future_status::ready) {
-        json response = response_future.get();
-        
-        if (response.contains("isError") && response["isError"].is_boolean() && response["isError"].get<bool>()) {
-            if (response.contains("error") && response["error"].is_object()) {
-                const auto& err_obj = response["error"];
-                int code = err_obj.contains("code") ? err_obj["code"].get<int>() : static_cast<int>(error_code::internal_error);
-                std::string message = err_obj.value("message", "");
-                // Handle error
-                throw mcp_exception(static_cast<error_code>(code), message);
+void stdio_client::handle_line(const std::string& line) {
+    try {
+        if (line.empty() || line == "\r") {
+            return;
+        }
+        if (json_nesting_exceeds(line, max_json_depth)) {
+            LOG_WARNING("Ignoring a message nested too deeply");
+            return;
+        }
+        const json message = json::parse(line);
+        if (!message.is_object() || message.value("jsonrpc", json()) != "2.0") {
+            return;
+        }
+        const json id = message.value("id", json());
+        const auto method = message.find("method");
+        if (method == message.end()) {
+            if (!id.is_null() && !pending_.complete(message)) {
+                LOG_WARNING("Received response for unknown request ID: ", id);
             }
+            return;
         }
-        
-        return response;
-    } else {
-        {
-            std::lock_guard<std::mutex> lock(response_mutex_);
-            pending_requests_.erase(req.id);
+        LOG_INFO("Received request/notification: ", *method);
+        if (!id.is_string() && !id.is_number_integer()) {
+            return;
         }
-        
-        throw mcp_exception(error_code::internal_error, "Timeout waiting for response");
+        json reply = {{"jsonrpc", "2.0"}, {"id", id}};
+        if (*method == "ping") {
+            reply["result"] = json::object();
+        } else {
+            reply["error"] = {{"code", static_cast<int>(error_code::method_not_found)},
+                              {"message", "Method not found"}};
+        }
+        send_message(reply);
+    } catch (const json::exception&) {
+        LOG_INFO("message: ", line); // Not JSON: a server that logs to stdout.
+    } catch (const std::exception& e) {
+        LOG_WARNING("Failed to handle a message from the server: ", e.what());
     }
 }
 
-} // namespace mcp 
+json stdio_client::send_jsonrpc(const request& req) {
+    if (req.is_notification()) {
+        send_message(req.to_json());
+        return json::object();
+    }
+
+    auto answer = pending_.add(req.id);
+    try {
+        send_message(req.to_json(), req.id);
+    } catch (...) {
+        pending_.forget(req.id);
+        throw;
+    }
+    if (answer.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+        pending_.forget(req.id);
+        throw mcp_exception(error_code::internal_error, "Timeout waiting for response");
+    }
+    return answer.get();
+}
+
+} // namespace mcp
