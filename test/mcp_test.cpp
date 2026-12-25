@@ -3071,6 +3071,9 @@ TEST_F(ServerCorrectnessTest, LegacyTransportKeepsItsVersionAndRefusesNonObjects
     for (const char* body : {"[]", "1", "\"x\"", "null"}) EXPECT_EQ(400, post(path, body)) << body;
     json init = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"},
                  {"params", {{"protocolVersion", "2024-11-05"}, {"capabilities", json::object()}}}};
+    json no_id = init;
+    no_id.erase("id");
+    EXPECT_EQ(400, post(path, no_id.dump()));
     EXPECT_EQ(202, post(path, init.dump()));
     EXPECT_NE(std::string::npos, wait_for_text("protocolVersion").find(R"("protocolVersion":"2024-11-05")"));
     // The session is usable as soon as this returns.

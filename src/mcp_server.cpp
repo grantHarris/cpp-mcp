@@ -1987,6 +1987,10 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
     
     // If it is a notification (no ID), process it directly and return 202 status code
     if (mcp_req.is_notification()) {
+        if (mcp_req.method == "initialize") {
+            set_jsonrpc_error(res, 400, nullptr, error_code::invalid_request, "initialize must have an id");
+            return;
+        }
         // Before the reply: the client's next request must find the session
         // initialized, and the pool could run that one first.
         if (mcp_req.method == "notifications/initialized") {
