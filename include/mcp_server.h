@@ -60,7 +60,9 @@ struct request_context {
     std::string protocol_version;
     std::string client_name;
     std::string client_version;
-    json client_capabilities = json::object();
+    // Never null. Shared with the session, because the client chooses its size:
+    // copying it for each request would let one client slow down all others.
+    std::shared_ptr<const json> client_capabilities = std::make_shared<const json>(json::object());
     // The level in effect when the request arrived. Empty means the client asked
     // for no log messages, and send_log(ctx, ...) then sends nothing.
     std::optional<std::string> log_level;
@@ -143,7 +145,8 @@ struct session_info {
     std::string client_version;
     std::string remote_addr;
     std::string protocol_version;
-    json client_capabilities = json::object();
+    // Never null. Shared, so that snapshots do not copy it under the server lock.
+    std::shared_ptr<const json> client_capabilities = std::make_shared<const json>(json::object());
     int64_t connected_at_unix = 0;
     int64_t last_seen_unix = 0;
     uint64_t tool_call_count = 0;

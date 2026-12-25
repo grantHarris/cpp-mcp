@@ -2349,13 +2349,13 @@ json server::handle_initialize(const request& req,
 
     // Handlers read this as an object. Null counts as absent: a default
     // constructed json is null, and our own sse_client sends it that way.
-    json client_capabilities = json::object();
+    auto client_capabilities = std::make_shared<const json>(json::object());
     if (params.contains("capabilities") && !params["capabilities"].is_null()) {
         if (!params["capabilities"].is_object()) {
             return response::create_error(req.id, error_code::invalid_params,
                                           "Invalid capabilities").to_json();
         }
-        client_capabilities = params["capabilities"];
+        client_capabilities = std::make_shared<const json>(params["capabilities"]);
     }
 
     // Log connection

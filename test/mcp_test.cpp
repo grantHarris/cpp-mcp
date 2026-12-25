@@ -2176,7 +2176,11 @@ TEST_F(ServerTest, ContextToolSeesSessionIdentityAndMeta) {
     EXPECT_EQ(seen.protocol_version, MCP_VERSION);
     EXPECT_EQ(seen.client_name, "TestClient");
     EXPECT_EQ(seen.client_version, "1.0.0");
-    EXPECT_TRUE(seen.client_capabilities.is_object());
+    ASSERT_TRUE(seen.client_capabilities);
+    EXPECT_TRUE(seen.client_capabilities->is_object());
+    // One copy per session, however many requests it makes.
+    EXPECT_EQ(seen.client_capabilities, srv_->get_sessions().at(0).client_capabilities);
+    EXPECT_TRUE(request_context{}.client_capabilities->is_object());
     EXPECT_EQ(seen.log_level, "warning");
     EXPECT_EQ(seen.request_id, 7);
     EXPECT_EQ(seen.meta["progressToken"], "tok-1");
@@ -2323,7 +2327,7 @@ TEST_F(ServerTest, ContextWithoutLogLevelSendsNoLogs) {
 TEST_F(ServerTest, InitializeValidatesClientCapabilities) {
     json caps_seen;
     srv_->register_method("test/caps", [&caps_seen](const json&, const request_context& ctx) -> json {
-        caps_seen = ctx.client_capabilities;
+        caps_seen = *ctx.client_capabilities;
         return json::object();
     });
     const auto initialize = [this](const json& extra) {
