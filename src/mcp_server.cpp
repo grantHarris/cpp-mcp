@@ -100,6 +100,12 @@ bool validate_schema_type(const mcp::json& schema,
                           const std::string& path,
                           std::string& error);
 
+static const std::array<const char*, 13> unsupported_keywords = {
+    "$ref", "$dynamicRef", "contains", "dependentSchemas", "else", "if",
+    "maxContains", "minContains", "patternProperties", "prefixItems",
+    "propertyNames", "then", "unevaluatedProperties"
+};
+
 size_t utf8_code_point_count(const std::string& value) {
     size_t count = 0;
     for (unsigned char c : value) {
@@ -301,11 +307,6 @@ bool validate_schema_type(const mcp::json& schema,
         return false;
     }
 
-    static const std::array<const char*, 13> unsupported_keywords = {
-        "$ref", "$dynamicRef", "contains", "dependentSchemas", "else", "if",
-        "maxContains", "minContains", "patternProperties", "prefixItems",
-        "propertyNames", "then", "unevaluatedProperties"
-    };
     for (const char* keyword : unsupported_keywords) {
         if (schema.contains(keyword)) {
             error = path + " uses unsupported JSON Schema keyword '" + keyword + "'";
@@ -472,6 +473,65 @@ int64_t unix_now() {
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
+}
+
+// Finds what makes a schema unusable whatever the value: subschemas that are not
+// schemas, and keywords that validate_schema_type() refuses.
+bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error) {
+    if (schema.is_boolean()) {
+        return true;
+    }
+    if (!schema.is_object()) {
+        error = path + " is not a JSON Schema";
+        return false;
+    }
+    for (const char* keyword : unsupported_keywords) {
+        if (schema.contains(keyword)) {
+            error = path + " uses unsupported JSON Schema keyword '" + keyword + "'";
+            return false;
+        }
+    }
+    for (const char* keyword : {"items", "additionalProperties", "not"}) {
+        if (schema.contains(keyword) &&
+            !schema_is_supported(schema[keyword], path + "." + keyword, error)) {
+            return false;
+        }
+    }
+    for (const char* keyword : {"properties", "allOf", "anyOf", "oneOf"}) {
+        if (!schema.contains(keyword)) {
+            continue;
+        }
+        if (!schema[keyword].is_structured()) {
+            error = path + "." + keyword + " does not hold schemas";
+            return false;
+        }
+        for (const auto& [key, subschema] : schema[keyword].items()) {
+            if (!schema_is_supported(subschema, path + "." + keyword + "." + key, error)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Why a handler's result may not be sent, or an empty string.
+std::string tool_result_problem(const mcp::tool& tool, const mcp::tool_result& result) {
+    if (!result.meta.is_null() && !result.meta.is_object()) {
+        return "meta must be an object";
+    }
+    const auto& structured = result.structured_content;
+    if (!structured.is_null() && !structured.is_object()) {
+        return "structured_content must be an object";
+    }
+    if (tool.output_schema.is_null() || result.is_error) {
+        return {};
+    }
+    if (structured.is_null()) {
+        return "the tool has an output schema but returned no structured_content";
+    }
+    std::string error;
+    validate_schema_type(tool.output_schema, structured, "structuredContent", error);
+    return error;
 }
 
 bool validate_tool_arguments(const mcp::json& schema,
@@ -1190,25 +1250,36 @@ void server::install_tool_methods() {
             return tool_error("Invalid tool arguments: " + validation_error);
         }
 
-        json tool_result = {{"isError", false}};
+        tool_result returned;
         try {
-            tool_result["content"] = entry->handler(tool_args, ctx);
+            returned = entry->handler(tool_args, ctx);
         } catch (const mcp_exception& e) {
-            tool_result["isError"] = true;
-            tool_result["content"] = json::array({
-                {{"type", "text"},
-                 {"text", mcp_exception_message(e, expose_error_details_,
-                                                "Tool execution failed")}}
-            });
+            return tool_error(mcp_exception_message(e, expose_error_details_,
+                                                    "Tool execution failed"));
         } catch (const std::exception& e) {
             LOG_ERROR("Tool handler exception for ", tool_name, ": ", e.what());
-            tool_result["isError"] = true;
-            tool_result["content"] = json::array({
-                {{"type", "text"},
-                 {"text", expose_error_details_ ? e.what() : "Tool execution failed"}}
-            });
+            return tool_error(expose_error_details_ ? e.what() : "Tool execution failed");
         }
-        return tool_result;
+
+        const auto problem = tool_result_problem(entry->definition, returned);
+        if (!problem.empty()) {
+            LOG_ERROR("Invalid result from tool ", tool_name, ": ", problem);
+            return tool_error("Tool returned an invalid result" +
+                              (expose_error_details_ ? ": " + problem : std::string()));
+        }
+        json result = {{"isError", returned.is_error}, {"content", std::move(returned.content)}};
+        if (!returned.structured_content.is_null()) {
+            if (result["content"].empty()) {
+                result["content"] = json::array({
+                    {{"type", "text"}, {"text", wire(returned.structured_content)}}
+                });
+            }
+            result["structuredContent"] = std::move(returned.structured_content);
+        }
+        if (!returned.meta.is_null()) {
+            result["_meta"] = std::move(returned.meta);
+        }
+        return result;
     });
 }
 
@@ -1325,10 +1396,23 @@ bool server::unregister_resource_template(const std::string& uri_template) {
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
-    add_tool(tool, adapt_legacy(std::move(handler)));
+    add_tool(tool, adapt_content(adapt_legacy(std::move(handler))));
 }
 
-void server::add_tool(const tool& tool, context_tool_handler handler) {
+void server::add_tool(const tool& tool, result_tool_handler handler) {
+    if (!tool.output_schema.is_null()) {
+        std::string error;
+        if (!tool.output_schema.is_object() ||
+            tool.output_schema.value("type", json()) != "object") {
+            error = "its root type must be \"object\"";
+        } else {
+            schema_is_supported(tool.output_schema, "outputSchema", error);
+        }
+        if (!error.empty()) {
+            throw mcp_exception(error_code::invalid_params,
+                                "Invalid output schema for tool " + tool.name + ": " + error);
+        }
+    }
     std::shared_ptr<const tool_entry> entry =
         std::make_shared<const tool_entry>(tool_entry{tool, std::move(handler)});
     {

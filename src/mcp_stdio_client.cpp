@@ -144,15 +144,7 @@ std::vector<tool> stdio_client::get_tools() {
     }
     
     for (const auto& tool_json : tools_json) {
-        tool t;
-        t.name = tool_json["name"];
-        t.description = tool_json["description"];
-        
-        if (tool_json.contains("inputSchema")) {
-            t.parameters_schema = tool_json["inputSchema"];
-        }
-        
-        tools.push_back(t);
+        tools.push_back(tool::from_json(tool_json));
     }
     
     return tools;

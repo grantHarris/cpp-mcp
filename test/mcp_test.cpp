@@ -2745,3 +2745,138 @@ TEST_F(LiveRegistrationTest, PagesStayInPlaceWhenEntriesChange) {
     EXPECT_EQ(-32602, call(sid, "tools/list", {{"cursor", 5}})["error"]["code"]);
     EXPECT_TRUE(call(sid, "tools/list", {{"cursor", nullptr}}).contains("result"));
 }
+
+// ===========================================================================
+// tool_result: everything a tools/call result can hold
+// ===========================================================================
+
+namespace {
+tool_result result_function(const json&, const request_context& ctx) {
+    tool_result result;
+    result.structured_content = {{"client", ctx.client_name}};
+    return result;
+}
+} // namespace
+
+class ToolResultTest : public LiveRegistrationTest {
+protected:
+    // Registers a tool that returns `result`, calls it, and gives its answer.
+    json answer(const tool_result& result, const json& output_schema = nullptr) {
+        auto t = tool_builder("r").with_description("R").with_output_schema(output_schema).build();
+        srv_->register_tool(t, [result](const json&, const request_context&) { return result; });
+        if (sid_.empty()) sid_ = mcp_initialize(*cli_).first;
+        return call(sid_, "tools/call", {{"name", "r"}})["result"];
+    }
+    static json text(const std::string& value) {
+        return json::array({{{"type", "text"}, {"text", value}}});
+    }
+    std::string sid_;
+    const json schema_ = {{"type", "object"},
+                          {"properties", {{"n", {{"type", "integer"}}}}},
+                          {"required", {"n"}}};
+};
+
+TEST_F(ToolResultTest, EveryFieldReachesTheClient) {
+    tool_result full;
+    full.content = text("for people");
+    full.structured_content = {{"n", 1}};
+    full.meta = {{"trace", "abc"}};
+    const auto result = answer(full);
+    EXPECT_FALSE(result["isError"].get<bool>());
+    EXPECT_EQ(text("for people"), result["content"]);
+    EXPECT_EQ(json({{"n", 1}}), result["structuredContent"]);
+    EXPECT_EQ(json({{"trace", "abc"}}), result["_meta"]);
+
+    // Absent fields stay absent.
+    EXPECT_EQ(json({{"isError", false}, {"content", json::array()}}), answer(tool_result{}));
+
+    tool_result failed;
+    failed.is_error = true;
+    failed.content = text("Unknown city");
+    EXPECT_EQ(json({{"isError", true}, {"content", text("Unknown city")}}), answer(failed));
+}
+
+TEST_F(ToolResultTest, StructuredContentIsRepeatedAsText) {
+    tool_result result;
+    result.structured_content = {{"s", "a\xff"}}; // Invalid UTF-8 must not lose the reply.
+    const auto got = answer(result);
+    ASSERT_EQ(1u, got["content"].size());
+    EXPECT_EQ("{\"s\":\"a\xEF\xBF\xBD\"}", got["content"][0]["text"]);
+}
+
+TEST_F(ToolResultTest, HandlerFormsAreToldApart) {
+    const auto t = tool_builder("f").with_description("F").build();
+    const std::string sid = mcp_initialize(*cli_).first;
+    const auto run = [&] { return call(sid, "tools/call", {{"name", "f"}})["result"]; };
+
+    srv_->register_tool(t, result_function);
+    EXPECT_EQ("TestClient", run()["structuredContent"]["client"]);
+    srv_->register_tool(t, [](const json&, const request_context& ctx) -> json { return text(ctx.client_name); });
+    EXPECT_EQ(text("TestClient"), run()["content"]);
+    srv_->register_tool(t, [](const json&, const std::string& s) -> json { return text(s); });
+    EXPECT_EQ(text(sid), run()["content"]);
+    srv_->register_tool(t, [](const auto&, const auto& s) { return text(s + "!"); });
+    EXPECT_EQ(text(sid + "!"), run()["content"]);
+    for (int form = 0; form < 2; ++form) {
+        form ? srv_->register_tool(t, result_tool_handler{}) : srv_->register_tool(t, nullptr);
+        EXPECT_EQ(text("Tool not found: f"), run()["content"]);
+    }
+}
+
+TEST_F(ToolResultTest, OutputSchemaIsEnforced) {
+    tool_result good, wrong, failed;
+    good.structured_content = {{"n", 1}};
+    wrong.structured_content = {{"n", "one"}};
+    failed.is_error = true;
+    failed.content = text("no luck");
+
+    EXPECT_EQ(good.structured_content, answer(good, schema_)["structuredContent"]);
+    EXPECT_EQ(text("no luck"), answer(failed, schema_)["content"]); // Errors need no match.
+
+    tool_result list, bad_meta;
+    list.structured_content = json::array({1});
+    bad_meta.meta = "x";
+    for (const auto& got : {answer(wrong, schema_), answer(tool_result{}, schema_), // Missing.
+                            answer(list), answer(bad_meta)}) {
+        EXPECT_TRUE(got["isError"].get<bool>());
+        EXPECT_FALSE(got.contains("structuredContent"));
+        const auto message = got["content"][0]["text"].get<std::string>();
+        EXPECT_EQ(0u, message.find("Tool returned an invalid result")) << message;
+    }
+}
+
+// Finding out on the first call would be after the tool did its work.
+TEST_F(ToolResultTest, UncheckableOutputSchemaIsRefusedAtRegistration) {
+    const json nested = {{"$ref", "#/x"}};
+    for (const json& bad : {
+             json("x"), json::object(), json({{"type", "array"}}), json({{"type", {"object"}}}),
+             json({{"type", "object"}, {"$ref", "#/x"}}),
+             json({{"type", "object"}, {"properties", {{"a", nested}}}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"items", nested}}}}}}),
+             json({{"type", "object"}, {"additionalProperties", nested}}),
+             json({{"type", "object"}, {"anyOf", json::array({nested})}}),
+             json({{"type", "object"}, {"allOf", 1}}),
+             json({{"type", "object"}, {"properties", {{"a", 1}}}})}) {
+        const auto t = tool_builder("bad").with_output_schema(bad).build();
+        EXPECT_THROW(srv_->register_tool(t, result_function), mcp_exception) << bad;
+    }
+    for (const auto& t : srv_->get_tools()) EXPECT_NE("bad", t.name);
+}
+
+TEST_F(ToolResultTest, ToolsRoundTripThroughTheList) {
+    const auto t = tool_builder("rt").with_description("RT").with_annotations({{"readOnlyHint", true}})
+                       .with_output_schema(schema_).build();
+    srv_->register_tool(t, result_function);
+    const std::string sid = mcp_initialize(*cli_).first;
+    const json tools = call(sid, "tools/list")["result"]["tools"];
+    for (const auto& listed : tools) {
+        if (listed["name"] == "rt") {
+            EXPECT_EQ(schema_, listed["outputSchema"]);
+            EXPECT_EQ(t.to_json(), tool::from_json(listed).to_json());
+        } else {
+            EXPECT_FALSE(listed.contains("outputSchema"));
+        }
+    }
+    // Only the name is required. A missing description used to throw.
+    EXPECT_EQ("", tool::from_json({{"name", "n"}}).description);
+}
