@@ -91,12 +91,8 @@ bool stdio_client::initialize(const std::string& client_name, const std::string&
     try {
         json result = send_jsonrpc(req);
         
-        // We speak the older 2024-11-05 too: it differs only in ways that do not
-        // matter to what this client uses.
-        const auto version = result.find("protocolVersion");
-        if (version != result.end() && version->is_string() && *version != "2024-11-05" &&
-            !is_supported_version(version->get<std::string>())) {
-            throw std::runtime_error("Unsupported protocol version " + version->get<std::string>());
+        if (!is_usable_server_version(result)) {
+            throw std::runtime_error("Unsupported protocol version " + result["protocolVersion"].dump());
         }
         
         {

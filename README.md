@@ -303,6 +303,8 @@ mcp::json content = client.read_resource("app://status");
 bool alive = client.ping();
 ```
 
+If the connection drops, waiting calls fail and the client reconnects, giving up after five failures in a row (`is_running()` then turns false, and `initialize()` starts again). After a reconnect the client initializes its new session by itself, but the server has forgotten the old one: subscribe to resources again if you need them.
+
 ### Stdio Client
 
 ```cpp

@@ -1561,9 +1561,7 @@ TEST_F(ServerTest, SendProgress) {
 
 // ===========================================================================
 // SSE Client Integration (uses sse_client class)
-// NOTE: sse_client teardown has a known segfault in thread cleanup.
-// These tests are disabled by default until the SSE client is fixed.
-// Run with: --gtest_also_run_disabled_tests
+// More in mcp_sse_client_test.cpp.
 // ===========================================================================
 
 class SseClientTest : public ::testing::Test {
@@ -1606,25 +1604,43 @@ protected:
     std::unique_ptr<sse_client> client_;
 };
 
-TEST_F(SseClientTest, DISABLED_InitializeAndPing) {
+TEST_F(SseClientTest, InitializeAndPing) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     EXPECT_TRUE(client_->ping());
 }
 
-TEST_F(SseClientTest, DISABLED_GetTools) {
+TEST_F(SseClientTest, GetTools) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     auto tools = client_->get_tools();
     ASSERT_EQ(tools.size(), 1);
     EXPECT_EQ(tools[0].name, "greet");
 }
 
-TEST_F(SseClientTest, DISABLED_CallTool) {
+TEST_F(SseClientTest, CallTool) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json result = client_->call_tool("greet", {{"name", "Alice"}});
     EXPECT_EQ(result["content"][0]["text"], "Hi Alice");
 }
 
-TEST_F(SseClientTest, DISABLED_ServerCapabilities) {
+TEST_F(SseClientTest, SlowCallsDoNotHoldUpOthers) {
+    std::promise<void> entered, release;
+    srv_->register_tool(tool_builder("slow").with_description("Slow").build(),
+                        [&](const json&, const std::string&) -> json {
+                            entered.set_value();
+                            release.get_future().wait_for(std::chrono::seconds(10));
+                            return json::array({{{"type", "text"}, {"text", "done"}}});
+                        });
+    ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
+    const auto start = std::chrono::steady_clock::now();
+    auto slow = std::async(std::launch::async, [&] { return client_->call_tool("slow", json::object()); });
+    entered.get_future().wait();
+    EXPECT_TRUE(client_->ping()); // The slow call has not ended yet.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(9));
+    release.set_value();
+    EXPECT_EQ("done", slow.get()["content"][0]["text"]);
+}
+
+TEST_F(SseClientTest, ServerCapabilities) {
     ASSERT_TRUE(client_->initialize("TestClient", "1.0.0"));
     json caps = client_->get_server_capabilities();
     EXPECT_TRUE(caps.contains("tools"));
