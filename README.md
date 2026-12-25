@@ -2,10 +2,12 @@
 
 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/specification/2025-11-25) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol, conforming to the **2025-11-25** protocol specification (also negotiates 2025-06-18 and 2025-03-26 with older clients).
 
+> **About this fork:** This repository started as a fork of [`hkr04/cpp-mcp`](https://github.com/hkr04/cpp-mcp) and has since evolved substantially beyond it into an actively maintained, production-hardened successor. Beyond upstream's baseline, this fork adds **MCP 2025-11-25** support, public HTTP security hardening (Bearer/OAuth `WWW-Authenticate` challenges, exact Origin allowlisting, pre-parse JSON depth limits, bounded queues and bodies), `request_context`, structured `tool_result` + `outputSchema` validation, live thread-safe registration/unregistration with `list_changed` and resource subscriptions, on-demand worker threads, a hardened `stdio_client` and server-side `start_stdio()` transport, POSIX/embedded portability without `std::filesystem`, and a comprehensive test suite verified under ASan+UBSan and TSan.
+
 ## Core Features
 
 - **JSON-RPC 2.0 Communication**: Request/response communication based on JSON-RPC 2.0 standard
-- **Dual Transport**: Streamable HTTP (`POST/GET/DELETE /mcp`) and legacy HTTP+SSE transports
+- **Transports**: Streamable HTTP (`POST/GET/DELETE /mcp`), legacy HTTP+SSE, and standard I/O (`start_stdio()`)
 - **Tools**: Register and call tools with fail-closed validation for common JSON Schema constraints
 - **Resources**: Static resources, file resources, and URI template-based dynamic resources
 - **Prompts**: Server-defined prompt templates with typed arguments
@@ -62,10 +64,11 @@ target_link_libraries(my_app PRIVATE mcp)
 
 ### Server (`mcp_server.h`)
 
-The server supports two transports simultaneously:
+The server supports HTTP and stdio transports:
 
 - **Streamable HTTP** (2025-03-26 onward): `POST /mcp` for requests, `GET /mcp` for SSE server-push, `DELETE /mcp` for session termination. Sessions are identified by the `Mcp-Session-Id` header. After `initialize`, clients send `MCP-Protocol-Version` on every request (per 2025-06-18); JSON-RPC batching is **not** supported.
 - **Legacy HTTP+SSE** (2024-11-05): `GET /sse` opens an SSE stream that delivers an endpoint URL, then `POST /message?session_id=...` for JSON-RPC messages.
+- **Stdio** (`start_stdio()`): Newline-delimited JSON-RPC over `stdin`/`stdout` (or custom streams) for local MCP hosts, with server logs routed to `stderr`.
 
 ### Client (`mcp_sse_client.h`, `mcp_stdio_client.h`)
 
@@ -134,6 +137,18 @@ srv.set_capabilities({
     {"logging", json::object()}
 });
 ```
+
+### Running the Server
+
+```cpp
+// HTTP / Streamable HTTP (and optional legacy SSE)
+srv.start(true);  // blocking (or false to run in the background)
+
+// Or Standard I/O (stdin/stdout) for local MCP hosts (Claude Desktop, Cursor, stdio_client):
+srv.start_stdio();  // blocks until stdin closes, stdout fails, or stop() is called
+```
+
+In stdio mode, all server logs go to `stderr`; handlers must never write to `stdout`. Server-to-client notifications (`send_log`, `send_progress`, `list_changed`, `resources/updated`) are written as newline-delimited JSON on `stdout`, and requests run on the thread pool so `notifications/cancelled` and concurrent calls are not blocked by a slow handler. On POSIX, `stop()` wakes an idle `start_stdio()` reader immediately and waits for it to finish; with custom `std::istream` overloads (or on Windows), close the input stream to unblock a blocked read. On normal `stdin` EOF, in-flight handlers get up to `conf.stdio_eof_grace_ms` (default `2000` ms) to complete before cancellation is signalled. See `examples/stdio_server_example.cpp` for a complete standalone server.
 
 ### Public HTTP Deployment
 
