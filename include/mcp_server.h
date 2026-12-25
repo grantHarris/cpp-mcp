@@ -933,6 +933,8 @@ private:
     struct tool_entry {
         tool definition;
         result_tool_handler handler;
+        // Why its input schema cannot be checked, or empty.
+        std::string schema_problem;
     };
     std::map<std::string, std::shared_ptr<const tool_entry>> tools_;
 

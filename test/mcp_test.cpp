@@ -2891,6 +2891,9 @@ TEST_F(ToolResultTest, UncheckableOutputSchemaIsRefusedAtRegistration) {
              json({{"type", "object"}, {"required", "a"}}),
              json({{"type", "object"}, {"required", json::array({1})}}),
              json({{"type", "object"}, {"minProperties", -1}}),
+             json({{"type", "object"}, {"dependentRequired", json::object()}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"minimum", "1"}}}}}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"multipleOf", 0}}}}}}),
              json({{"type", "object"}, {"properties", {{"a", {{"type", "text"}}}}}}),
              json({{"type", "object"}, {"properties", {{"a", {{"enum", json::array()}}}}}}),
              json({{"type", "object"}, {"properties", {{"a", {{"uniqueItems", 1}}}}}}),
@@ -2925,6 +2928,168 @@ TEST_F(ToolResultTest, ToolsRoundTripThroughTheList) {
     }
     // Only the name is required. A missing description used to throw.
     EXPECT_EQ("", tool::from_json({{"name", "n"}}).description);
+}
+
+class SchemaValidatorTest : public LiveRegistrationTest {
+protected:
+    // Whether a tool whose argument "v" has this schema accepts the value.
+    bool accepts(const json& schema, const json& value) {
+        tool t;
+        t.name = "v";
+        t.parameters_schema = {{"type", "object"}, {"properties", {{"v", schema}}}};
+        srv_->register_tool(t, [this](const json& args, const std::string&) {
+            seen_ = args["v"];
+            return json::array();
+        });
+        if (sid_.empty()) sid_ = mcp_initialize(*cli_).first;
+        const auto result = call(sid_, "tools/call", {{"name", "v"}, {"arguments", {{"v", value}}}})["result"];
+        message_ = result["content"].empty() ? "" : result["content"][0]["text"].get<std::string>();
+        return !result["isError"].get<bool>();
+    }
+    static json array(std::initializer_list<const char*> items) {
+        json result = json::array();
+        for (const char* item : items) result.push_back(json::parse(item));
+        return result;
+    }
+    std::string sid_, message_;
+    json seen_;
+};
+
+TEST_F(SchemaValidatorTest, EqualityIsByValue) {
+    const json ab = json::parse(R"({"a":1,"b":[2]})"), ba = json::parse(R"({"b":[2.0],"a":1.0})");
+    EXPECT_TRUE(accepts({{"const", ab}}, ba));
+    EXPECT_TRUE(accepts({{"enum", json::array({1, ab})}}, ba));
+    EXPECT_FALSE(accepts({{"const", ab}}, json::parse(R"({"a":1,"b":[3]})")));
+    EXPECT_FALSE(accepts({{"const", ab}}, json::parse(R"({"a":1,"c":[2]})")));
+    EXPECT_TRUE(accepts({{"const", 1.0}}, 1));
+    EXPECT_FALSE(accepts({{"const", 1}}, true));
+    EXPECT_FALSE(accepts({{"const", 0}}, nullptr));
+    EXPECT_FALSE(accepts({{"const", 0}}, ""));
+    EXPECT_FALSE(accepts({{"const", -1}}, UINT64_MAX));
+    EXPECT_FALSE(accepts({{"const", 9007199254740993}}, 9007199254740992.0)); // 2^53 + 1
+
+    const json unique = {{"uniqueItems", true}};
+    EXPECT_FALSE(accepts(unique, json::array({ab, 1, ba})));
+    EXPECT_FALSE(accepts(unique, array({"1", "2", "1.0"})));
+    EXPECT_TRUE(accepts(unique, array({"1", "true", "\"1\"", "[1]", "{\"1\":1}", "null", "[]", "{}", "0", "false"})));
+    EXPECT_TRUE(accepts(unique, array({"9223372036854775813", "-1", "1", "18446744073709551615", "9007199254740993",
+                                       "9007199254740992.0", "1e300", "-1e300"})));
+    EXPECT_FALSE(accepts(unique, array({"9223372036854775808", "-1", "1", "9223372036854775808.0"})));
+}
+
+// Comparing every pair would be 450 million comparisons.
+TEST_F(SchemaValidatorTest, UniqueItemsIsFastForLargeArrays) {
+    json items = json::array();
+    for (int i = 0; i < 30000; ++i) items.push_back(i);
+    cli_->set_read_timeout(60); // For sanitizer builds on a busy machine.
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(accepts({{"uniqueItems", true}}, items));
+    items.push_back(5000.0);
+    EXPECT_FALSE(accepts({{"uniqueItems", true}}, items));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(30));
+}
+
+TEST_F(SchemaValidatorTest, IntegersMayBeWrittenAsDoubles) {
+    const json integer = {{"type", "integer"}};
+    EXPECT_TRUE(accepts(integer, 5.0));
+    EXPECT_TRUE(seen_.is_number_integer()) << seen_; // The handler gets a real one.
+    EXPECT_FALSE(accepts(integer, 5.5));
+    EXPECT_FALSE(accepts(integer, 1e300)); // Beyond what a handler could read.
+    EXPECT_TRUE(accepts({{"type", {"integer", "null"}}}, 3e9));
+    EXPECT_TRUE(seen_.is_number_integer());
+    EXPECT_TRUE(accepts({{"items", integer}}, json::array({1.0})));
+    EXPECT_TRUE(seen_[0].is_number_integer());
+    for (const char* keyword : {"anyOf", "oneOf"}) { // How generators write a nullable integer.
+        const json nullable = {{keyword, json::array({integer, {{"type", "null"}}})}};
+        EXPECT_TRUE(accepts(nullable, 5.0));
+        EXPECT_TRUE(seen_.is_number_integer()) << seen_;
+        EXPECT_TRUE(accepts(nullable, nullptr));
+        const json object = {{keyword, json::array({{{"type", "null"}}, {{"properties", {{"n", nullable}}}, {"type", "object"}}})}};
+        EXPECT_TRUE(accepts(object, {{"n", 7.0}}));
+        EXPECT_TRUE(seen_["n"].is_number_integer()) << seen_;
+    }
+    EXPECT_TRUE(accepts({{"type", "number"}}, 5.0));
+    EXPECT_TRUE(seen_.is_number_float()); // Nobody asked for an integer.
+}
+
+TEST_F(SchemaValidatorTest, BoundsAreExactAndNeverIgnored) {
+    EXPECT_TRUE(accepts({{"minimum", 0}}, UINT64_MAX)); // Not negative.
+    EXPECT_FALSE(accepts({{"minimum", 0}}, -1));
+    EXPECT_FALSE(accepts({{"maximum", 9007199254740992}}, 9007199254740993));
+    EXPECT_FALSE(accepts({{"maximum", 9007199254740992.0}}, 9007199254740993));
+    EXPECT_TRUE(accepts({{"maximum", 1e300}}, UINT64_MAX));
+    EXPECT_TRUE(accepts({{"minimum", -1.5}}, -1));
+    EXPECT_FALSE(accepts({{"minimum", -1.5}}, -2));
+    EXPECT_FALSE(accepts({{"exclusiveMinimum", 1.0}}, 1));
+    EXPECT_FALSE(accepts({{"exclusiveMaximum", 1}}, 1.0));
+    EXPECT_TRUE(accepts({{"exclusiveMaximum", 1}}, 0.5));
+    for (const char* keyword : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}) {
+        EXPECT_FALSE(accepts({{keyword, "1"}}, 1)) << keyword;
+    }
+}
+
+TEST_F(SchemaValidatorTest, MultipleOf) {
+    const auto multiple = [this](const json& value, const json& of) { return accepts({{"multipleOf", of}}, value); };
+    EXPECT_FALSE(multiple(10000000001, 2));
+    EXPECT_TRUE(multiple(10000000002, 2));
+    EXPECT_FALSE(multiple(UINT64_MAX, 2));
+    EXPECT_TRUE(multiple(INT64_MIN, 2));
+    EXPECT_FALSE(multiple(-3, 2.0));
+    EXPECT_TRUE(multiple(19.99, 0.01));
+    EXPECT_TRUE(multiple(123456789.12, 0.01));
+    EXPECT_FALSE(multiple(19.995, 0.01));
+    EXPECT_TRUE(multiple(4.5, 1.5));
+    EXPECT_FALSE(multiple(0.0000000001, 1));
+    EXPECT_FALSE(multiple(1000000000000000.5, 1));
+    EXPECT_FALSE(multiple(100000000000000.0625, 1));
+    EXPECT_FALSE(multiple(200000000000000.09375, 1));
+    EXPECT_TRUE(multiple(1e308, 0.5));
+    EXPECT_FALSE(multiple(1e308, 0.123456789));
+    EXPECT_TRUE(multiple(0, 3));
+    for (const json& bad : {json(0), json(-1)}) EXPECT_FALSE(multiple(4, bad));
+}
+
+// Failing to check is not the same as "does not match".
+TEST_F(SchemaValidatorTest, NotAnyOfAndOneOfDoNotHideWhatCannotBeChecked) {
+    for (const json& bad : {json({{"$ref", "#/x"}}), json({{"minimum", "x"}}), json({{"pattern", "["}}),
+                            json({{"type", "text"}}), json({{"multipleOf", 0}}), json({{"items", {{"$ref", "#"}}}}),
+                            json(5)}) {
+        EXPECT_FALSE(accepts({{"not", bad}}, "x")) << bad;
+        EXPECT_FALSE(accepts({{"anyOf", json::array({true, bad})}}, "x")) << bad;
+        EXPECT_FALSE(accepts({{"oneOf", json::array({true, bad})}}, "x")) << bad;
+        EXPECT_FALSE(accepts({{"items", {{"not", bad}}}}, json::array())) << bad;
+        EXPECT_NE(std::string::npos, message_.find("unusable input schema")) << message_;
+    }
+    const json string_type = {{"type", "string"}};
+    for (const json& bad : {json::array(), json::array({string_type}), json(5), json(nullptr)}) {
+        EXPECT_FALSE(accepts({{"not", bad}}, "x")) << bad;
+        EXPECT_NE(std::string::npos, message_.find("unusable input schema")) << message_;
+    }
+    for (const char* keyword : {"anyOf", "oneOf"}) {
+        for (const json& bad : {json::array(), string_type}) {
+            EXPECT_FALSE(accepts({{keyword, bad}}, "x")) << keyword << bad;
+            EXPECT_FALSE(accepts({{"not", {{keyword, bad}}}}, "x")) << keyword << bad;
+        }
+    }
+    EXPECT_TRUE(accepts({{"not", {{"type", "string"}}}}, 1));
+    EXPECT_FALSE(accepts({{"not", {{"type", "string"}}}}, "x"));
+
+    // Elsewhere only the values that reach a bad subschema fail, as before.
+    EXPECT_TRUE(accepts({{"properties", {{"unused", {{"$ref", "#/x"}}}}}}, json::object()));
+    EXPECT_FALSE(accepts({{"properties", {{"used", {{"$ref", "#/x"}}}}}}, {{"used", 1}}));
+    // These were always ignored.
+    EXPECT_TRUE(accepts({{"dependentRequired", {{"a", {"b"}}}}}, {{"a", 1}}));
+}
+
+// On Linux this overflowed the stack and ended the process.
+TEST_F(SchemaValidatorTest, LongStringsDoNotReachThePattern) {
+    const json letters = {{"pattern", "^((((a)|b)|c)|d)*$"}};
+    EXPECT_TRUE(accepts(letters, std::string(2048, 'a')));
+    EXPECT_FALSE(accepts(letters, std::string(2049, 'a')));
+    EXPECT_FALSE(accepts({{"pattern", "^[a-z]+$"}}, std::string(200000, 'a')));
+    EXPECT_NE(std::string::npos, message_.find("too long to check")) << message_;
+    EXPECT_FALSE(accepts({{"not", letters}}, std::string(200000, 'x')));
+    EXPECT_TRUE(accepts({{"type", "string"}}, std::string(200000, 'a')));
 }
 
 class ServerCorrectnessTest : public LiveRegistrationTest {

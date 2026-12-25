@@ -181,7 +181,7 @@ Bind sessions to a stable principal in the handler rather than to the literal ac
 
 `max_queued_http_requests` bounds memory during overload. cpp-httplib closes newly accepted sockets once this queue is full, so clients may observe a connection reset rather than an HTTP 503 response. Set it to `0` only when an upstream proxy provides a suitable connection/backpressure limit.
 
-Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
+Tool argument validation covers types (including unions and `null`), `required`, `properties`, `additionalProperties`, `enum`, `const`, numeric and length bounds, patterns, array constraints, and `allOf`/`anyOf`/`oneOf`/`not`. Schemas using unsupported advanced keywords such as `$ref`, conditional schemas, `contains`, or `unevaluatedProperties` fail closed with a tool error. `dependentRequired`, `dependencies`, `additionalItems` and `unevaluatedItems` are not checked, and registering such a tool logs a warning. A string longer than 2,048 bytes is refused if its schema has a `pattern`, because matching it could overflow the stack on Linux. An integer sent as `5.0` reaches the handler as `5`. Applications needing full JSON Schema 2020-12 support should validate with a dedicated schema library in the tool handler.
 
 ### Registering Tools
 
