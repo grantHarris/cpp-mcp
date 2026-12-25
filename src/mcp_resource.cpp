@@ -52,6 +52,36 @@ std::string path_extension(const std::string& path)
     return (pos == std::string::npos || pos == 0) ? "" : name.substr(pos);
 }
 
+// Whether bytes can travel as JSON text. A NUL is valid UTF-8, but text files
+// have none and binary formats nearly always do.
+bool is_text(const std::string& bytes)
+{
+    const size_t size = bytes.size();
+    const auto byte = [&](size_t i) { return static_cast<unsigned char>(bytes[i]); };
+    for (size_t i = 0; i < size;) {
+        const unsigned char lead = byte(i);
+        if (lead == 0) return false;
+        if (lead < 0x80) {
+            ++i;
+            continue;
+        }
+        const size_t length = lead >= 0xc2 && lead < 0xe0 ? 2 : lead >= 0xe0 && lead < 0xf0 ? 3
+                            : lead >= 0xf0 && lead < 0xf5 ? 4 : 0;
+        if (length == 0 || size - i < length) return false;
+        for (size_t k = 1; k < length; ++k) {
+            if ((byte(i + k) & 0xc0) != 0x80) return false;
+        }
+        // Overlong forms, surrogates, and values past U+10FFFF.
+        const unsigned char next = byte(i + 1);
+        if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next > 0x9f) ||
+            (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next > 0x8f)) {
+            return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
 } // anonymous namespace
 
 namespace mcp {
@@ -202,11 +232,13 @@ json file_resource::read() const {
         modified_ = false;
     }
 
-    return {
-        {"uri", uri_},
-        {"mimeType", mime_type_},
-        {"text", content}
-    };
+    json result = {{"uri", uri_}, {"mimeType", mime_type_}};
+    if (is_text(content)) {
+        result["text"] = content;
+    } else {
+        result["blob"] = base64::encode(content.data(), content.size());
+    }
+    return result;
 }
 
 bool file_resource::is_modified() const {

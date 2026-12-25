@@ -6,6 +6,7 @@
 #ifndef MCP_LOGGER_H
 #define MCP_LOGGER_H
 
+#include <atomic>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -30,7 +31,6 @@ public:
     }
     
     void set_level(log_level level) {
-        std::lock_guard<std::mutex> lock(mutex_);
         level_ = level;
     }
     
@@ -113,7 +113,7 @@ private:
         std::cerr << ss.str() << std::endl;
     }
     
-    log_level level_;
+    std::atomic<log_level> level_; // Read by every log call, without the mutex.
     std::mutex mutex_;
 };
 
