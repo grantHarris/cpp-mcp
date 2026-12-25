@@ -2587,7 +2587,7 @@ TEST(LiveRegistration, AdvertisedFeaturesAnswerWhileEmpty) {
     srv.register_method("prompts/list", [](const json&, const std::string&) -> json {
         return {{"prompts", "from the host"}};
     });
-    srv.set_capabilities({{"tools", json::object()}, {"prompts", json::object()}});
+    srv.set_capabilities({{"tools", json::object()}, {"prompts", json::object()}, {"resources", false}});
     ASSERT_TRUE(srv.start(false));
     httplib::Client cli("127.0.0.1", conf.port);
     auto [sid, _] = mcp_initialize(cli);
@@ -2691,6 +2691,17 @@ TEST_F(LiveRegistrationTest, SubscribersAreToldAboutUpdates) {
     srv_->register_resource("test://hello", std::make_shared<text_resource>("test://hello", "h", "text/plain"));
     srv_->notify_resource_updated("test://hello");
     EXPECT_EQ(0u, count(queued(removed), updated));
+}
+
+TEST_F(LiveRegistrationTest, UnusableEntriesAreRefused) {
+    EXPECT_THROW(srv_->register_resource("test://null", nullptr), mcp_exception);
+    EXPECT_THROW(srv_->register_resource_template("null://{id}", "n", "text/plain", "", nullptr), mcp_exception);
+    srv_->register_tool(tool_builder("empty").build(), nullptr);
+    auto [sid, _] = mcp_initialize(*cli_);
+    EXPECT_EQ(1u, call(sid, "resources/list")["result"]["resources"].size());
+    EXPECT_EQ(-32602, call(sid, "resources/read", {{"uri", "null://1"}})["error"]["code"]);
+    call(sid, "tools/call", {{"name", "empty"}});
+    EXPECT_EQ(0u, srv_->get_sessions().at(0).tool_call_count);
 }
 
 TEST(EventDispatcher, SendOnceSkipsOnlyWhatIsStillQueued) {

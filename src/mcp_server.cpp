@@ -953,9 +953,13 @@ void server::set_capabilities(const json& capabilities) {
     // An advertised feature must answer even while nothing is registered yet:
     // "Method not found" would tell the client that it does not exist.
     if (capabilities_.is_object()) {
-        if (capabilities_.contains("tools")) install_tool_methods();
-        if (capabilities_.contains("resources")) install_resource_methods();
-        if (capabilities_.contains("prompts")) install_prompt_methods();
+        const auto advertised = [this](const char* kind) {
+            const auto capability = capabilities_.find(kind);
+            return capability != capabilities_.end() && capability->is_object();
+        };
+        if (advertised("tools")) install_tool_methods();
+        if (advertised("resources")) install_resource_methods();
+        if (advertised("prompts")) install_prompt_methods();
     }
 }
 
@@ -976,7 +980,7 @@ void server::add_method(const std::string& method, context_method_handler handle
 
 void server::register_notification(const std::string& method, notification_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
-    notification_handlers_[method] = handler;
+    notification_handlers_[method].swap(handler);
 }
 
 // Simple URI template matching: extracts {param} segments from a template.
@@ -1210,7 +1214,7 @@ void server::install_tool_methods() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = tools_.find(tool_name);
-            if (it != tools_.end()) {
+            if (it != tools_.end() && it->second->handler) {
                 entry = it->second;
                 auto it_session = session_clients_.find(ctx.session_id);
                 if (it_session != session_clients_.end()) {
@@ -1218,7 +1222,7 @@ void server::install_tool_methods() {
                 }
             }
         }
-        if (!entry || !entry->handler) {
+        if (!entry) {
             return tool_error("Tool not found: " + tool_name);
         }
 
@@ -1331,6 +1335,9 @@ void server::install_prompt_methods() {
 // destructors may call the server.
 
 void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
+    if (!resource) {
+        throw mcp_exception(error_code::invalid_params, "Cannot register null resource");
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         resources_[path].swap(resource);
@@ -1365,6 +1372,10 @@ void server::register_resource_template(
     const std::string& description,
     resource_template_handler handler)
 {
+    if (!handler) {
+        throw mcp_exception(error_code::invalid_params,
+                            "Cannot register a resource template without a handler");
+    }
     auto entry = std::make_shared<const resource_template_entry>(resource_template_entry{
         uri_template, name, mime_type, description, std::move(handler)});
     {
