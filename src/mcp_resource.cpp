@@ -74,6 +74,7 @@ json text_resource::get_metadata() const {
 }
 
 json text_resource::read() const {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     modified_ = false;
     return {
         {"uri", uri_},
@@ -83,6 +84,7 @@ json text_resource::read() const {
 }
 
 bool text_resource::is_modified() const {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     return modified_;
 }
 
@@ -91,6 +93,7 @@ std::string text_resource::get_uri() const {
 }
 
 void text_resource::set_text(const std::string& text) {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     if (text_ != text) {
         text_ = text;
         modified_ = true;
@@ -98,6 +101,7 @@ void text_resource::set_text(const std::string& text) {
 }
 
 std::string text_resource::get_text() const {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     return text_;
 }
 
@@ -119,6 +123,7 @@ json binary_resource::get_metadata() const {
 }
 
 json binary_resource::read() const {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     modified_ = false;
     
     // Base64 encode the binary data
@@ -135,6 +140,7 @@ json binary_resource::read() const {
 }
 
 bool binary_resource::is_modified() const {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     return modified_;
 }
 
@@ -143,6 +149,7 @@ std::string binary_resource::get_uri() const {
 }
 
 void binary_resource::set_data(const uint8_t* data, size_t size) {
+    std::lock_guard<std::mutex> lock(content_mutex_);
     data_.resize(size);
     if (size > 0) {
         std::memcpy(data_.data(), data, size);
@@ -183,19 +190,22 @@ json file_resource::read() const {
     std::stringstream buffer;
     buffer << file.rdbuf();
     
-    // Update text content
-    const_cast<file_resource*>(this)->set_text(buffer.str());
-    
-    // Update last modified time
-    last_modified_ = file_last_write_time(file_path_);
-    
-    // Mark as not modified after read
-    modified_ = false;
-    
+    const std::string content = buffer.str();
+    const auto written = file_last_write_time(file_path_);
+
+    // Several requests can read this at once, so each returns what it read
+    // itself; the lock covers only what is remembered.
+    {
+        std::lock_guard<std::mutex> lock(content_mutex_);
+        const_cast<file_resource*>(this)->text_ = content;
+        last_modified_ = written;
+        modified_ = false;
+    }
+
     return {
         {"uri", uri_},
         {"mimeType", mime_type_},
-        {"text", text_}
+        {"text", content}
     };
 }
 
@@ -205,6 +215,7 @@ bool file_resource::is_modified() const {
     }
 
     const auto current_modified = file_last_write_time(file_path_);
+    std::lock_guard<std::mutex> lock(content_mutex_);
     return current_modified != last_modified_;
 }
 

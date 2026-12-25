@@ -338,38 +338,16 @@ public:
     }
 
     bool send_event(const std::string& message) {
-        if (closed_.load(std::memory_order_acquire) || message.empty()) {
-            return false;
-        }
-
-        try {
-            std::lock_guard<std::mutex> lk(m_);
-
-            if (closed_.load(std::memory_order_acquire)) {
-                return false;
-            }
-
-            // Drop on overflow. Returning false signals the caller (heartbeat
-            // loop / tool response thread) that the connection is wedged so
-            // they can decide whether to close it. Silently dropping would
-            // mask a stuck consumer.
-            if (queue_.size() >= MAX_QUEUED_EVENTS) {
-                return false;
-            }
-
-            queue_.push_back(message);
-            // notify_all — multiple threads may wait on cv_ (wait_event +
-            // wait_for_close) with different predicates. notify_one could
-            // wake the "wrong" thread (e.g. a heartbeat sleeper), which
-            // sees its predicate is still false and goes back to sleep,
-            // starving the thread that actually needed the signal.
-            cv_.notify_all();
-            return true;
-        } catch (...) {
-            return false;
-        }
+        return enqueue(message, false, false);
     }
-    
+
+    // For "something changed" events, where one that is still queued already
+    // says it. past_limit queues it even when the queue is full; use that only
+    // for a fixed set of messages, which keeps the queue bounded.
+    bool send_event_once(const std::string& message, bool past_limit = false) {
+        return enqueue(message, true, past_limit);
+    }
+
     void close() {
         // Change the predicate under the waiter's mutex to avoid a lost wakeup
         // between checking closed_ and entering condition_variable::wait.
@@ -403,6 +381,43 @@ public:
     }
 
 private:
+    bool enqueue(const std::string& message, bool once, bool past_limit) {
+        if (closed_.load(std::memory_order_acquire) || message.empty()) {
+            return false;
+        }
+
+        try {
+            std::lock_guard<std::mutex> lk(m_);
+
+            if (closed_.load(std::memory_order_acquire)) {
+                return false;
+            }
+
+            if (once && std::find(queue_.begin(), queue_.end(), message) != queue_.end()) {
+                return true;
+            }
+
+            // Drop on overflow. Returning false signals the caller (heartbeat
+            // loop / tool response thread) that the connection is wedged so
+            // they can decide whether to close it. Silently dropping would
+            // mask a stuck consumer.
+            if (!past_limit && queue_.size() >= MAX_QUEUED_EVENTS) {
+                return false;
+            }
+
+            queue_.push_back(message);
+            // notify_all — multiple threads may wait on cv_ (wait_event +
+            // wait_for_close) with different predicates. notify_one could
+            // wake the "wrong" thread (e.g. a heartbeat sleeper), which
+            // sees its predicate is still false and goes back to sleep,
+            // starving the thread that actually needed the signal.
+            cv_.notify_all();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void close_locked() {
         if (!closed_.exchange(true, std::memory_order_release)) {
             cv_.notify_all();
@@ -663,6 +678,28 @@ public:
     }
 
     /**
+     * @brief Remove a registered tool, prompt, resource or resource template
+     * @return True if there was one to remove
+     *
+     * These and the register_* functions may be called at any time, from any
+     * thread, including from handlers. While the server runs, clients are sent
+     * list_changed if the matching capability sets listChanged. A call that
+     * already started keeps its handler, which may still be running on return.
+     */
+    bool unregister_tool(const std::string& name);
+    bool unregister_prompt(const std::string& name);
+    bool unregister_resource(const std::string& path);
+    bool unregister_resource_template(const std::string& uri_template);
+
+    /**
+     * @brief Tell the clients subscribed to a resource that its content changed
+     * @param uri The path the resource was registered at
+     * @note Clients can subscribe to registered resources, not to URIs that only
+     *       match a template.
+     */
+    void notify_resource_updated(const std::string& uri);
+
+    /**
      * @brief Register a session cleanup handler
      * @param key Identifies the registrant, so re-registering replaces rather
      *            than accumulates
@@ -863,10 +900,11 @@ private:
     // Notification handlers
     std::map<std::string, notification_handler> notification_handlers_;
     
-    // Resources map (path -> resource)
+    // Registered entries are immutable and shared, so a request keeps the one it
+    // found while the host replaces or removes it. All four maps need mutex_.
     std::map<std::string, std::shared_ptr<resource>> resources_;
 
-    // Resource templates (2025-03-26 spec)
+    // Resource templates (2025-03-26 spec), in registration order.
     struct resource_template_entry {
         std::string uri_template;
         std::string name;
@@ -874,13 +912,32 @@ private:
         std::string description;
         resource_template_handler handler;
     };
-    std::vector<resource_template_entry> resource_templates_;
+    std::map<uint64_t, std::shared_ptr<const resource_template_entry>> resource_templates_;
+    uint64_t next_template_id_ = 0;
 
-    // Tools map (name -> handler)
-    std::map<std::string, std::pair<tool, context_tool_handler>> tools_;
+    struct tool_entry {
+        tool definition;
+        context_tool_handler handler;
+    };
+    std::map<std::string, std::shared_ptr<const tool_entry>> tools_;
 
-    // Prompts map (name -> {prompt, handler})
-    std::map<std::string, std::pair<prompt, context_prompt_handler>> prompts_;
+    struct prompt_entry {
+        prompt definition;
+        context_prompt_handler handler;
+    };
+    std::map<std::string, std::shared_ptr<const prompt_entry>> prompts_;
+
+    // Resource URIs each session subscribed to.
+    std::map<std::string, std::set<std::string>> session_subscriptions_;
+
+    // Add the built-in methods of a feature. Need mutex_ held.
+    void install_tool_methods();
+    void install_resource_methods();
+    void install_prompt_methods();
+
+    // Tell initialized sessions that "tools", "resources" or "prompts" changed,
+    // if the server is running and advertises listChanged for it.
+    void notify_list_changed(const std::string& kind);
 
     // Authentication handler
     auth_handler auth_handler_;

@@ -127,7 +127,7 @@ mcp::server srv(conf);
 srv.set_server_info("My Server", "1.0.0");
 srv.set_capabilities({
     {"tools", {{"listChanged", true}}},
-    {"resources", {{"subscribe", true}}},
+    {"resources", {{"subscribe", true}, {"listChanged", true}}},
     {"prompts", {{"listChanged", true}}},
     {"logging", json::object()}
 });
@@ -235,6 +235,26 @@ srv.register_prompt(summarize, [](const mcp::json& args, const std::string& sess
     };
 });
 ```
+
+### Changing Things While Running
+
+Tools, prompts, resources and templates can be registered, replaced and removed at any time, from any thread. Clients are sent `list_changed` when the matching capability sets `listChanged`:
+
+```cpp
+srv.register_tool(extra, extra_handler);
+srv.unregister_tool("extra");  // also _prompt, _resource and _resource_template
+```
+
+A call that already started finishes with the handler it found, so keep what a handler uses alive until it returns.
+
+Clients that subscribed to a registered resource are told about new content when you say so:
+
+```cpp
+res->set_text("Busy");
+srv.notify_resource_updated("app://status");
+```
+
+Subscriptions cover registered resources, not URIs that only match a template. The server reads resources from several threads at once; the built-in classes allow that, and your own `mcp::resource` must too.
 
 ### Logging
 
