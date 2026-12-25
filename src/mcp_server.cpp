@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -51,6 +52,10 @@ mcp::json request_id_or_null(const mcp::json& message) {
 // plain dump() throws on it, which loses the whole reply.
 std::string wire(const mcp::json& message) {
     return message.dump(-1, ' ', false, mcp::json::error_handler_t::replace);
+}
+
+std::string sse_message(const mcp::json& message) {
+    return "event: message\r\ndata: " + wire(message) + "\r\n\r\n";
 }
 
 void set_jsonrpc_error(httplib::Response& res,
@@ -885,6 +890,17 @@ void server::set_server_info(const std::string& name, const std::string& version
 void server::set_capabilities(const json& capabilities) {
     std::lock_guard<std::mutex> lock(mutex_);
     capabilities_ = capabilities;
+    // An advertised feature must answer even while nothing is registered yet:
+    // "Method not found" would tell the client that it does not exist.
+    if (capabilities_.is_object()) {
+        const auto advertised = [this](const char* kind) {
+            const auto capability = capabilities_.find(kind);
+            return capability != capabilities_.end() && capability->is_object();
+        };
+        if (advertised("tools")) install_tool_methods();
+        if (advertised("resources")) install_resource_methods();
+        if (advertised("prompts")) install_prompt_methods();
+    }
 }
 
 void server::set_instructions(const std::string& instructions) {
@@ -898,12 +914,13 @@ void server::register_method(const std::string& method, method_handler handler) 
 
 void server::add_method(const std::string& method, context_method_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
-    method_handlers_[method] = std::move(handler);
+    // Swapped so that the old handler is destroyed after the lock is released.
+    method_handlers_[method].swap(handler);
 }
 
 void server::register_notification(const std::string& method, notification_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
-    notification_handlers_[method] = handler;
+    notification_handlers_[method].swap(handler);
 }
 
 // Simple URI template matching: extracts {param} segments from a template.
@@ -939,119 +956,342 @@ static bool match_uri_template(const std::string& tmpl,
     return ti == tmpl.size() && ui == uri.size();
 }
 
-void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    resources_[path] = resource;
+// One page of a list, in key order. The cursor is the last key already sent, so
+// entries added or removed between pages never shift the ones still to come.
+constexpr size_t LIST_PAGE_SIZE = 1000;
 
-    // Register methods for resource access
-    if (method_handlers_.find("resources/read") == method_handlers_.end()) {
-        method_handlers_["resources/read"] = [this](const json& params, const request_context& ctx) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
+template <typename Key, typename Entry>
+struct list_page {
+    std::vector<Entry> entries;
+    std::optional<Key> next; // Set when more entries follow.
+};
 
-            std::string uri = params["uri"];
+template <typename Key, typename Entry>
+static list_page<Key, Entry> page_after(const std::map<Key, Entry>& all,
+                                        const std::optional<Key>& cursor) {
+    list_page<Key, Entry> page;
+    auto it = cursor ? all.upper_bound(*cursor) : all.begin();
+    for (; it != all.end() && page.entries.size() < LIST_PAGE_SIZE; ++it) {
+        page.entries.push_back(it->second);
+        page.next = it->first;
+    }
+    if (it == all.end()) {
+        page.next.reset();
+    }
+    return page;
+}
 
-            // Try static resources first
+static std::optional<std::string> cursor_param(const json& params) {
+    if (!params.contains("cursor") || params["cursor"].is_null()) {
+        return std::nullopt;
+    }
+    if (!params["cursor"].is_string()) {
+        throw mcp_exception(error_code::invalid_params, "Invalid cursor");
+    }
+    return params["cursor"].get<std::string>();
+}
+
+static std::string required_string(const json& params, const char* key) {
+    if (!params.contains(key) || !params[key].is_string()) {
+        throw mcp_exception(error_code::invalid_params,
+                            std::string("Missing or invalid '") + key + "' parameter");
+    }
+    return params[key].get<std::string>();
+}
+
+// The built-in handlers below run on many threads while the host may register
+// or unregister. They take what they need under mutex_ and call host code
+// (handlers, resources) only after releasing it.
+//
+// The install_* functions need mutex_ held. emplace() leaves a handler that the
+// host registered for the same method in place.
+
+void server::install_resource_methods() {
+    method_handlers_.emplace("resources/read", [this](const json& params, const request_context& ctx) -> json {
+        const std::string uri = required_string(params, "uri");
+        std::shared_ptr<resource> found;
+        std::shared_ptr<const resource_template_entry> matched;
+        std::map<std::string, std::string> uri_params;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // Static resources come before templates.
             auto it = resources_.find(uri);
             if (it != resources_.end()) {
-                json contents = json::array();
-                contents.push_back(it->second->read());
-                return json{{"contents", contents}};
-            }
-
-            // Try resource templates
-            for (const auto& tmpl : resource_templates_) {
-                std::map<std::string, std::string> uri_params;
-                if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
-                    json result = tmpl.handler(uri, uri_params, ctx.session_id);
-                    json contents = json::array();
-                    contents.push_back(result);
-                    return json{{"contents", contents}};
+                found = it->second;
+            } else {
+                for (const auto& [id, tmpl] : resource_templates_) {
+                    if (match_uri_template(tmpl->uri_template, uri, uri_params)) {
+                        matched = tmpl;
+                        break;
+                    }
                 }
             }
-
+        }
+        if (!found && !matched) {
             throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
-        };
-    }
-    
-    if (method_handlers_.find("resources/list") == method_handlers_.end()) {
-        method_handlers_["resources/list"] = [this](const json& params, const request_context& ctx) -> json {
-            // Cursor-based pagination: cursor is the index to start from
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
+        }
+        json contents = json::array();
+        contents.push_back(found ? found->read()
+                                 : matched->handler(uri, uri_params, ctx.session_id));
+        return json{{"contents", contents}};
+    });
 
-            json resources = json::array();
-            size_t idx = 0;
-            for (const auto& [uri, res] : resources_) {
-                if (idx >= start && resources.size() < page_size) {
-                    resources.push_back(res->get_metadata());
+    method_handlers_.emplace("resources/list", [this](const json& params, const request_context&) -> json {
+        const auto cursor = cursor_param(params);
+        list_page<std::string, std::shared_ptr<resource>> page;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            page = page_after(resources_, cursor);
+        }
+        json result = {{"resources", json::array()}};
+        for (const auto& entry : page.entries) {
+            result["resources"].push_back(entry->get_metadata());
+        }
+        if (page.next) {
+            result["nextCursor"] = *page.next;
+        }
+        return result;
+    });
+
+    method_handlers_.emplace("resources/subscribe", [this](const json& params, const request_context& ctx) -> json {
+        const std::string uri = required_string(params, "uri");
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Only registered resources, so a client cannot grow this without bound.
+        if (resources_.find(uri) == resources_.end()) {
+            throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
+        }
+        // The session may have closed while this request waited; do not
+        // recreate state that nothing would remove.
+        if (session_dispatchers_.count(ctx.session_id) == 0) {
+            throw mcp_exception(error_code::invalid_request, "Session not found");
+        }
+        session_subscriptions_[ctx.session_id].insert(uri);
+        return json::object();
+    });
+
+    method_handlers_.emplace("resources/unsubscribe", [this](const json& params, const request_context& ctx) -> json {
+        const std::string uri = required_string(params, "uri");
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto session = session_subscriptions_.find(ctx.session_id);
+        if (session != session_subscriptions_.end()) {
+            session->second.erase(uri);
+            if (session->second.empty()) {
+                session_subscriptions_.erase(session);
+            }
+        }
+        return json::object();
+    });
+
+    method_handlers_.emplace("resources/templates/list", [this](const json& params, const request_context&) -> json {
+        std::optional<uint64_t> cursor;
+        if (const auto text = cursor_param(params)) {
+            uint64_t id = 0;
+            const char* end = text->data() + text->size();
+            const auto parsed = std::from_chars(text->data(), end, id);
+            if (parsed.ec != std::errc() || parsed.ptr != end) {
+                throw mcp_exception(error_code::invalid_params, "Invalid cursor");
+            }
+            cursor = id;
+        }
+        list_page<uint64_t, std::shared_ptr<const resource_template_entry>> page;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            page = page_after(resource_templates_, cursor);
+        }
+        json result = {{"resourceTemplates", json::array()}};
+        for (const auto& tmpl : page.entries) {
+            result["resourceTemplates"].push_back({
+                {"uriTemplate", tmpl->uri_template},
+                {"name", tmpl->name},
+                {"description", tmpl->description},
+                {"mimeType", tmpl->mime_type}
+            });
+        }
+        if (page.next) {
+            result["nextCursor"] = std::to_string(*page.next);
+        }
+        return result;
+    });
+}
+
+void server::install_tool_methods() {
+    method_handlers_.emplace("tools/list", [this](const json& params, const request_context&) -> json {
+        const auto cursor = cursor_param(params);
+        list_page<std::string, std::shared_ptr<const tool_entry>> page;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            page = page_after(tools_, cursor);
+        }
+        json result = {{"tools", json::array()}};
+        for (const auto& entry : page.entries) {
+            result["tools"].push_back(entry->definition.to_json());
+        }
+        if (page.next) {
+            result["nextCursor"] = *page.next;
+        }
+        return result;
+    });
+
+    method_handlers_.emplace("tools/call", [this](const json& params, const request_context& ctx) -> json {
+        // Spec 2025-11-25 (SEP-1303): tool input-validation failures are
+        // returned as CallToolResult{ isError: true, ... }, not as
+        // JSON-RPC -32602 protocol errors, so the model can self-correct.
+        auto tool_error = [](const std::string& msg) {
+            return json{
+                {"isError", true},
+                {"content", json::array({
+                    {{"type", "text"}, {"text", msg}}
+                })}
+            };
+        };
+
+        if (!params.contains("name") || !params["name"].is_string()) {
+            return tool_error("Missing or invalid 'name' parameter");
+        }
+
+        std::string tool_name = params["name"];
+        std::shared_ptr<const tool_entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = tools_.find(tool_name);
+            if (it != tools_.end() && it->second->handler) {
+                entry = it->second;
+                auto it_session = session_clients_.find(ctx.session_id);
+                if (it_session != session_clients_.end()) {
+                    ++it_session->second.tool_call_count;
                 }
-                idx++;
             }
+        }
+        if (!entry) {
+            return tool_error("Tool not found: " + tool_name);
+        }
 
-            json result = {{"resources", resources}};
-            if (start + page_size < resources_.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
+        json tool_args = params.contains("arguments") ? params["arguments"] : json::object();
+
+        // "arguments" is optional in the spec, so an explicit null means the
+        // same thing as omitting the key. Clients routinely send it that way
+        // for no-argument tools - our own sse_client does, since a default
+        // constructed json is null - and schema validation would otherwise
+        // reject every such call with "arguments must be of type 'object'".
+        if (tool_args.is_null()) {
+            tool_args = json::object();
+        }
+
+        if (tool_args.is_string()) {
+            const auto too_deep = nesting_error(tool_args.get_ref<const std::string&>());
+            if (!too_deep.empty()) {
+                return tool_error("Invalid JSON arguments: " + too_deep);
             }
-            return result;
-        };
+            try {
+                tool_args = json::parse(tool_args.get<std::string>());
+            } catch (const json::exception& e) {
+                return tool_error("Invalid JSON arguments: " + std::string(e.what()));
+            }
+        }
+
+        std::string validation_error;
+        if (!validate_tool_arguments(entry->definition.parameters_schema, tool_args, validation_error)) {
+            return tool_error("Invalid tool arguments: " + validation_error);
+        }
+
+        json tool_result = {{"isError", false}};
+        try {
+            tool_result["content"] = entry->handler(tool_args, ctx);
+        } catch (const mcp_exception& e) {
+            tool_result["isError"] = true;
+            tool_result["content"] = json::array({
+                {{"type", "text"},
+                 {"text", mcp_exception_message(e, expose_error_details_,
+                                                "Tool execution failed")}}
+            });
+        } catch (const std::exception& e) {
+            LOG_ERROR("Tool handler exception for ", tool_name, ": ", e.what());
+            tool_result["isError"] = true;
+            tool_result["content"] = json::array({
+                {{"type", "text"},
+                 {"text", expose_error_details_ ? e.what() : "Tool execution failed"}}
+            });
+        }
+        return tool_result;
+    });
+}
+
+void server::install_prompt_methods() {
+    method_handlers_.emplace("prompts/list", [this](const json& params, const request_context&) -> json {
+        const auto cursor = cursor_param(params);
+        list_page<std::string, std::shared_ptr<const prompt_entry>> page;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            page = page_after(prompts_, cursor);
+        }
+        json result = {{"prompts", json::array()}};
+        for (const auto& entry : page.entries) {
+            result["prompts"].push_back(entry->definition.to_json());
+        }
+        if (page.next) {
+            result["nextCursor"] = *page.next;
+        }
+        return result;
+    });
+
+    method_handlers_.emplace("prompts/get", [this](const json& params, const request_context& ctx) -> json {
+        const std::string prompt_name = required_string(params, "name");
+        std::shared_ptr<const prompt_entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = prompts_.find(prompt_name);
+            if (it != prompts_.end()) {
+                entry = it->second;
+            }
+        }
+        if (!entry || !entry->handler) {
+            throw mcp_exception(error_code::invalid_params, "Prompt not found: " + prompt_name);
+        }
+
+        json arguments = params.contains("arguments") ? params["arguments"] : json::object();
+        json result = entry->handler(arguments, ctx);
+
+        // Ensure the result contains description
+        if (!result.contains("description")) {
+            result["description"] = entry->definition.description;
+        }
+        return result;
+    });
+}
+
+// Each function below swaps the old entry out, so that it is destroyed after
+// mutex_ is released: a handler's captures are host objects, and their
+// destructors may call the server.
+
+void server::register_resource(const std::string& path, std::shared_ptr<resource> resource) {
+    if (!resource) {
+        throw mcp_exception(error_code::invalid_params, "Cannot register null resource");
     }
-    
-    if (method_handlers_.find("resources/subscribe") == method_handlers_.end()) {
-        method_handlers_["resources/subscribe"] = [this](const json& params, const request_context& ctx) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
-            
-            std::string uri = params["uri"];
-            auto it = resources_.find(uri);
-            if (it == resources_.end()) {
-                throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
-            }
-            
-            return json::object();
-        };
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resources_[path].swap(resource);
+        install_resource_methods();
     }
+    notify_list_changed("resources");
+}
 
-    if (method_handlers_.find("resources/unsubscribe") == method_handlers_.end()) {
-        method_handlers_["resources/unsubscribe"] = [this](const json& params, const request_context& ctx) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
-            return json::object();
-        };
+bool server::unregister_resource(const std::string& path) {
+    std::shared_ptr<resource> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = resources_.find(path);
+        if (it == resources_.end()) {
+            return false;
+        }
+        removed = std::move(it->second);
+        resources_.erase(it);
+        for (auto session = session_subscriptions_.begin(); session != session_subscriptions_.end();) {
+            session->second.erase(path);
+            session = session->second.empty() ? session_subscriptions_.erase(session) : std::next(session);
+        }
     }
-
-    if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
-        method_handlers_["resources/templates/list"] = [this](const json& params, const request_context& ctx) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            json templates_json = json::array();
-            for (size_t i = start; i < resource_templates_.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = resource_templates_[i];
-                templates_json.push_back({
-                    {"uriTemplate", tmpl.uri_template},
-                    {"name", tmpl.name},
-                    {"description", tmpl.description},
-                    {"mimeType", tmpl.mime_type}
-                });
-            }
-
-            json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < resource_templates_.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
-    }
+    notify_list_changed("resources");
+    return true;
 }
 
 void server::register_resource_template(
@@ -1061,64 +1301,38 @@ void server::register_resource_template(
     const std::string& description,
     resource_template_handler handler)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    resource_templates_.push_back({uri_template, name, mime_type, description, std::move(handler)});
-
-    // Ensure resource read/list/template handlers are registered
-    // (they may already exist if register_resource was called first)
-    if (method_handlers_.find("resources/read") == method_handlers_.end()) {
-        // Force registration by calling register_resource with a dummy,
-        // or just register the read handler directly.
-        method_handlers_["resources/read"] = [this](const json& params, const request_context& ctx) -> json {
-            if (!params.contains("uri") || !params["uri"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'uri' parameter");
-            }
-            std::string uri = params["uri"];
-            auto it = resources_.find(uri);
-            if (it != resources_.end()) {
-                json contents = json::array();
-                contents.push_back(it->second->read());
-                return json{{"contents", contents}};
-            }
-            for (const auto& tmpl : resource_templates_) {
-                std::map<std::string, std::string> uri_params;
-                if (match_uri_template(tmpl.uri_template, uri, uri_params)) {
-                    json result = tmpl.handler(uri, uri_params, ctx.session_id);
-                    json contents = json::array();
-                    contents.push_back(result);
-                    return json{{"contents", contents}};
-                }
-            }
-            throw mcp_exception(error_code::invalid_params, "Resource not found: " + uri);
-        };
+    if (!handler) {
+        throw mcp_exception(error_code::invalid_params,
+                            "Cannot register a resource template without a handler");
     }
-
-    if (method_handlers_.find("resources/templates/list") == method_handlers_.end()) {
-        method_handlers_["resources/templates/list"] = [this](const json& params, const request_context& /*ctx*/) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            json templates_json = json::array();
-            for (size_t i = start; i < resource_templates_.size() && templates_json.size() < page_size; i++) {
-                const auto& tmpl = resource_templates_[i];
-                templates_json.push_back({
-                    {"uriTemplate", tmpl.uri_template},
-                    {"name", tmpl.name},
-                    {"description", tmpl.description},
-                    {"mimeType", tmpl.mime_type}
-                });
-            }
-
-            json result = {{"resourceTemplates", templates_json}};
-            if (start + page_size < resource_templates_.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
+    auto entry = std::make_shared<const resource_template_entry>(resource_template_entry{
+        uri_template, name, mime_type, description, std::move(handler)});
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resource_templates_.emplace(next_template_id_++, std::move(entry));
+        install_resource_methods();
     }
+    notify_list_changed("resources");
+}
+
+bool server::unregister_resource_template(const std::string& uri_template) {
+    std::vector<std::shared_ptr<const resource_template_entry>> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = resource_templates_.begin(); it != resource_templates_.end();) {
+            if (it->second->uri_template == uri_template) {
+                removed.push_back(std::move(it->second));
+                it = resource_templates_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (removed.empty()) {
+        return false;
+    }
+    notify_list_changed("resources");
+    return true;
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
@@ -1126,116 +1340,29 @@ void server::register_tool(const tool& tool, tool_handler handler) {
 }
 
 void server::add_tool(const tool& tool, context_tool_handler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    tools_[tool.name] = std::make_pair(tool, std::move(handler));
-    
-    // Register methods for tool listing and calling
-    if (method_handlers_.find("tools/list") == method_handlers_.end()) {
-        method_handlers_["tools/list"] = [this](const json& params, const request_context& ctx) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            json tools_json = json::array();
-            size_t idx = 0;
-            for (const auto& [name, tool_pair] : tools_) {
-                if (idx >= start && tools_json.size() < page_size) {
-                    tools_json.push_back(tool_pair.first.to_json());
-                }
-                idx++;
-            }
-
-            json result = {{"tools", tools_json}};
-            if (start + page_size < tools_.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
+    std::shared_ptr<const tool_entry> entry =
+        std::make_shared<const tool_entry>(tool_entry{tool, std::move(handler)});
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tools_[tool.name].swap(entry);
+        install_tool_methods();
     }
-    
-    if (method_handlers_.find("tools/call") == method_handlers_.end()) {
-        method_handlers_["tools/call"] = [this](const json& params, const request_context& ctx) -> json {
-            // Spec 2025-11-25 (SEP-1303): tool input-validation failures are
-            // returned as CallToolResult{ isError: true, ... }, not as
-            // JSON-RPC -32602 protocol errors, so the model can self-correct.
-            auto tool_error = [](const std::string& msg) {
-                return json{
-                    {"isError", true},
-                    {"content", json::array({
-                        {{"type", "text"}, {"text", msg}}
-                    })}
-                };
-            };
+    notify_list_changed("tools");
+}
 
-            if (!params.contains("name") || !params["name"].is_string()) {
-                return tool_error("Missing or invalid 'name' parameter");
-            }
-
-            std::string tool_name = params["name"];
-            auto it = tools_.find(tool_name);
-            if (it == tools_.end() || !it->second.second) {
-                return tool_error("Tool not found: " + tool_name);
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto it_session = session_clients_.find(ctx.session_id);
-                if (it_session != session_clients_.end()) {
-                    ++it_session->second.tool_call_count;
-                }
-            }
-
-            json tool_args = params.contains("arguments") ? params["arguments"] : json::object();
-
-            // "arguments" is optional in the spec, so an explicit null means the
-            // same thing as omitting the key. Clients routinely send it that way
-            // for no-argument tools - our own sse_client does, since a default
-            // constructed json is null - and schema validation would otherwise
-            // reject every such call with "arguments must be of type 'object'".
-            if (tool_args.is_null()) {
-                tool_args = json::object();
-            }
-
-            if (tool_args.is_string()) {
-                const auto too_deep = nesting_error(tool_args.get_ref<const std::string&>());
-                if (!too_deep.empty()) {
-                    return tool_error("Invalid JSON arguments: " + too_deep);
-                }
-                try {
-                    tool_args = json::parse(tool_args.get<std::string>());
-                } catch (const json::exception& e) {
-                    return tool_error("Invalid JSON arguments: " + std::string(e.what()));
-                }
-            }
-
-            std::string validation_error;
-            if (!validate_tool_arguments(it->second.first.parameters_schema, tool_args, validation_error)) {
-                return tool_error("Invalid tool arguments: " + validation_error);
-            }
-
-            json tool_result = {{"isError", false}};
-            try {
-                tool_result["content"] = it->second.second(tool_args, ctx);
-            } catch (const mcp_exception& e) {
-                tool_result["isError"] = true;
-                tool_result["content"] = json::array({
-                    {{"type", "text"},
-                     {"text", mcp_exception_message(e, expose_error_details_,
-                                                    "Tool execution failed")}}
-                });
-            } catch (const std::exception& e) {
-                LOG_ERROR("Tool handler exception for ", tool_name, ": ", e.what());
-                tool_result["isError"] = true;
-                tool_result["content"] = json::array({
-                    {{"type", "text"},
-                     {"text", expose_error_details_ ? e.what() : "Tool execution failed"}}
-                });
-            }
-            return tool_result;
-        };
+bool server::unregister_tool(const std::string& name) {
+    std::shared_ptr<const tool_entry> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = tools_.find(name);
+        if (it == tools_.end()) {
+            return false;
+        }
+        removed = std::move(it->second);
+        tools_.erase(it);
     }
+    notify_list_changed("tools");
+    return true;
 }
 
 void server::register_prompt(const prompt& prompt, prompt_handler handler) {
@@ -1243,55 +1370,79 @@ void server::register_prompt(const prompt& prompt, prompt_handler handler) {
 }
 
 void server::add_prompt(const prompt& prompt, context_prompt_handler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    prompts_[prompt.name] = std::make_pair(prompt, std::move(handler));
-
-    if (method_handlers_.find("prompts/list") == method_handlers_.end()) {
-        method_handlers_["prompts/list"] = [this](const json& params, const request_context& ctx) -> json {
-            size_t start = 0;
-            size_t page_size = 1000;
-            if (params.contains("cursor") && params["cursor"].is_string()) {
-                try { start = std::stoul(params["cursor"].get<std::string>()); } catch (...) {}
-            }
-
-            json prompts_json = json::array();
-            size_t idx = 0;
-            for (const auto& [name, prompt_pair] : prompts_) {
-                if (idx >= start && prompts_json.size() < page_size) {
-                    prompts_json.push_back(prompt_pair.first.to_json());
-                }
-                idx++;
-            }
-
-            json result = {{"prompts", prompts_json}};
-            if (start + page_size < prompts_.size()) {
-                result["nextCursor"] = std::to_string(start + page_size);
-            }
-            return result;
-        };
+    std::shared_ptr<const prompt_entry> entry =
+        std::make_shared<const prompt_entry>(prompt_entry{prompt, std::move(handler)});
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        prompts_[prompt.name].swap(entry);
+        install_prompt_methods();
     }
+    notify_list_changed("prompts");
+}
 
-    if (method_handlers_.find("prompts/get") == method_handlers_.end()) {
-        method_handlers_["prompts/get"] = [this](const json& params, const request_context& ctx) -> json {
-            if (!params.contains("name") || !params["name"].is_string()) {
-                throw mcp_exception(error_code::invalid_params, "Missing or invalid 'name' parameter");
+bool server::unregister_prompt(const std::string& name) {
+    std::shared_ptr<const prompt_entry> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = prompts_.find(name);
+        if (it == prompts_.end()) {
+            return false;
+        }
+        removed = std::move(it->second);
+        prompts_.erase(it);
+    }
+    notify_list_changed("prompts");
+    return true;
+}
+
+void server::notify_list_changed(const std::string& kind) {
+    std::vector<std::shared_ptr<event_dispatcher>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_ || !capabilities_.is_object()) {
+            return;
+        }
+        const auto capability = capabilities_.find(kind);
+        if (capability == capabilities_.end() || !capability->is_object()) {
+            return;
+        }
+        const auto advertised = capability->find("listChanged");
+        if (advertised == capability->end() || *advertised != true) {
+            return;
+        }
+        for (const auto& [session_id, dispatcher] : session_dispatchers_) {
+            const auto initialized = session_initialized_.find(session_id);
+            if (initialized != session_initialized_.end() && initialized->second) {
+                targets.push_back(dispatcher);
             }
+        }
+    }
+    const std::string event =
+        sse_message(request::create_notification(kind + "/list_changed").to_json());
+    for (const auto& dispatcher : targets) {
+        // Never dropped for a full queue: the client would keep a stale list.
+        // There are three kinds and each is queued once, so this stays bounded.
+        dispatcher->send_event_once(event, true);
+    }
+}
 
-            std::string prompt_name = params["name"];
-            auto it = prompts_.find(prompt_name);
-            if (it == prompts_.end() || !it->second.second) {
-                throw mcp_exception(error_code::invalid_params, "Prompt not found: " + prompt_name);
+void server::notify_resource_updated(const std::string& uri) {
+    std::vector<std::shared_ptr<event_dispatcher>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [session_id, uris] : session_subscriptions_) {
+            const auto dispatcher = session_dispatchers_.find(session_id);
+            if (uris.count(uri) != 0 && dispatcher != session_dispatchers_.end()) {
+                targets.push_back(dispatcher->second);
             }
-
-            json arguments = params.contains("arguments") ? params["arguments"] : json::object();
-            json result = it->second.second(arguments, ctx);
-
-            // Ensure the result contains description
-            if (!result.contains("description")) {
-                result["description"] = it->second.first.description;
-            }
-            return result;
-        };
+        }
+    }
+    const std::string event =
+        sse_message(request::create_notification("resources/updated", {{"uri", uri}}).to_json());
+    for (const auto& dispatcher : targets) {
+        if (!dispatcher->send_event_once(event)) {
+            LOG_WARNING("Dropped a resources/updated notification: ", uri);
+        }
     }
 }
 
@@ -1309,8 +1460,8 @@ std::vector<tool> server::get_tools() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<tool> tools;
     
-    for (const auto& [name, tool_pair] : tools_) {
-        tools.push_back(tool_pair.first);
+    for (const auto& [name, entry] : tools_) {
+        tools.push_back(entry->definition);
     }
     
     return tools;
@@ -2362,10 +2513,9 @@ json server::handle_initialize(const request& req,
     LOG_INFO("Client connected: ", client_name, " ", client_version);
     
     // Return server info and capabilities
-    json server_info = {
-        {"name", name_},
-        {"version", version_}
-    };
+    json server_info;
+    json capabilities;
+    std::string instructions;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2374,6 +2524,9 @@ json server::handle_initialize(const request& req,
             return response::create_error(req.id, error_code::internal_error,
                                           "Session closed during initialization").to_json();
         }
+        server_info = {{"name", name_}, {"version", version_}};
+        capabilities = capabilities_;
+        instructions = instructions_;
         session_protocol_versions_[session_id] = negotiated_version;
 
         // clientInfo arrives once, here. Keeping it is what lets an operator
@@ -2408,12 +2561,12 @@ json server::handle_initialize(const request& req,
 
     json result = {
         {"protocolVersion", negotiated_version},
-        {"capabilities", capabilities_},
+        {"capabilities", capabilities},
         {"serverInfo", server_info}
     };
 
-    if (!instructions_.empty()) {
-        result["instructions"] = instructions_;
+    if (!instructions.empty()) {
+        result["instructions"] = instructions;
     }
 
     LOG_INFO("Initialization successful, waiting for notifications/initialized notification");
@@ -2447,9 +2600,7 @@ void server::send_jsonrpc(const std::string& session_id, const json& message) {
     }
     
     // Send message
-    std::stringstream ss;
-    ss << "event: message\r\ndata: " << wire(message) << "\r\n\r\n";
-    bool result = dispatcher->send_event(ss.str());
+    bool result = dispatcher->send_event(sse_message(message));
     
     if (!result) {
         LOG_ERROR("Failed to send message to session: ", session_id);
@@ -2813,6 +2964,7 @@ void server::close_session(const std::string& session_id) {
         session_clients_.erase(session_id);
         session_log_levels_.erase(session_id);
         in_flight_requests_.erase(session_id);
+        session_subscriptions_.erase(session_id);
         // Copy cleanup handlers so we can invoke them without holding the lock.
         cleanup_handlers_copy = session_cleanup_handler_;
     }

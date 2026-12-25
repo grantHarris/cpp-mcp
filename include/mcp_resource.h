@@ -17,9 +17,18 @@
 #include <functional>
 #include <map>
 #include <ctime>
+#include <mutex>
 #include <utility>
 
 namespace mcp {
+
+// Guards a resource's content without making the resource uncopyable: a copy
+// gets a lock of its own.
+struct resource_mutex : std::mutex {
+    resource_mutex() = default;
+    resource_mutex(const resource_mutex&) : std::mutex() {}
+    resource_mutex& operator=(const resource_mutex&) { return *this; }
+};
 
 /**
  * @class resource
@@ -27,6 +36,9 @@ namespace mcp {
  * 
  * The resource class defines the interface for resources that can be
  * accessed through the MCP protocol. Each resource is identified by a URI.
+ *
+ * The server calls get_metadata() and read() from several threads at once, so
+ * an implementation must allow that. The resources in this file do.
  */
 class resource {
 public:
@@ -119,6 +131,7 @@ protected:
     std::string name_;
     std::string mime_type_;
     std::string description_;
+    mutable resource_mutex content_mutex_; // Guards text_ and modified_.
     std::string text_;
     mutable bool modified_;
 };
@@ -177,7 +190,8 @@ public:
     
     /**
      * @brief Get the binary content of the resource
-     * @return The binary content
+     * @return The binary content. The reference is not safe to read while
+     *         another thread calls set_data().
      */
     const std::vector<uint8_t>& get_data() const;
 
@@ -186,6 +200,7 @@ protected:
     std::string name_;
     std::string mime_type_;
     std::string description_;
+    mutable resource_mutex content_mutex_; // Guards data_ and modified_.
     std::vector<uint8_t> data_;
     mutable bool modified_;
 };
@@ -222,7 +237,7 @@ public:
 
 private:
     std::string file_path_;
-    mutable std::pair<time_t, long> last_modified_;
+    mutable std::pair<time_t, long> last_modified_; // Guarded by content_mutex_.
     
     /**
      * @brief Guess the MIME type from file extension

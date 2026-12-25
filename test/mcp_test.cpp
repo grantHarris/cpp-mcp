@@ -8,6 +8,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <fstream>
 #include <future>
 #include "mcp_message.h"
 #include "mcp_server.h"
@@ -2448,4 +2449,310 @@ TEST_F(ServerTest, ProgressNeedsATokenFromTheClient) {
     EXPECT_EQ(std::string::npos, received.find("0.25"));
     EXPECT_NE(std::string::npos, received.find("\"progressToken\":\"tok\""));
     EXPECT_NE(std::string::npos, received.find("\"progressToken\":7"));
+}
+
+// ===========================================================================
+// Registering, replacing and removing while the server runs
+// ===========================================================================
+
+class LiveRegistrationTest : public ServerTest {
+protected:
+    static constexpr const char* TOOLS_CHANGED = "notifications/tools/list_changed";
+
+    static json text_handler(const json&, const std::string&) { return json::array(); }
+
+    json call(httplib::Client& cli, const std::string& sid, const std::string& method,
+              const json& params = json::object()) {
+        json req = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+        return mcp_post(cli, "/mcp", req, sid)["_body"];
+    }
+    json call(const std::string& sid, const std::string& method, const json& params = json::object()) {
+        return call(*cli_, sid, method, params);
+    }
+    // Everything queued for the session, read from a GET stream up to `until`.
+    std::string read_stream(const std::string& sid, const std::string& until) {
+        std::string received;
+        httplib::Client stream("127.0.0.1", port_);
+        stream.set_read_timeout(5);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        stream.Get("/mcp", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}},
+                   [&](const char* data, size_t n) {
+                       received.append(data, n);
+                       return received.find(until) == std::string::npos &&
+                              std::chrono::steady_clock::now() < deadline;
+                   });
+        return received;
+    }
+    // Call once per session: the server may not have noticed yet that an earlier
+    // stream is gone, and could still hand it an event.
+    std::string queued(const std::string& sid) {
+        srv_->send_log(sid, "error", "test", "end-marker");
+        const auto received = read_stream(sid, "end-marker");
+        EXPECT_NE(std::string::npos, received.find("end-marker"));
+        return received;
+    }
+    static size_t count(const std::string& text, const std::string& part) {
+        size_t n = 0;
+        for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+        return n;
+    }
+};
+
+// Run under TSan: the built-in handlers used to read the registries unlocked.
+TEST_F(LiveRegistrationTest, RequestsRaceWithRegistration) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    const std::string path = ::testing::TempDir() + "mcp_live_" + std::to_string(port_) + ".txt";
+    { std::ofstream(path) << "file content"; }
+    srv_->register_resource("file://live", std::make_shared<file_resource>(path));
+    auto text = std::make_shared<text_resource>("test://text", "text", "text/plain");
+    srv_->register_resource("test://text", text);
+
+    std::atomic<bool> done{false};
+    std::vector<std::thread> clients;
+    std::atomic<int> bad{0};
+    for (int t = 0; t < 4; ++t) {
+        clients.emplace_back([&, sid = sid] {
+            httplib::Client cli("127.0.0.1", port_);
+            while (!done) {
+                call(cli, sid, "tools/list");
+                call(cli, sid, "tools/call", {{"name", "live"}, {"arguments", json::object()}});
+                call(cli, sid, "prompts/list");
+                call(cli, sid, "prompts/get", {{"name", "live"}});
+                call(cli, sid, "resources/list");
+                call(cli, sid, "resources/templates/list");
+                call(cli, sid, "resources/read", {{"uri", "live://x"}});
+                call(cli, sid, "resources/read", {{"uri", "test://text"}});
+                call(cli, sid, "resources/subscribe", {{"uri", "test://live"}});
+                call(cli, sid, "resources/unsubscribe", {{"uri", "test://live"}});
+                const auto file = call(cli, sid, "resources/read", {{"uri", "file://live"}});
+                if (file["result"]["contents"][0]["text"] != "file content") ++bad;
+            }
+        });
+    }
+    const auto live = tool_builder("live").with_description("Live").build();
+    prompt p;
+    p.name = "live";
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    for (int i = 0; std::chrono::steady_clock::now() < until; ++i) {
+        srv_->register_tool(live, text_handler);
+        srv_->register_prompt(p, [](const json&, const std::string&) -> json {
+            return {{"messages", json::array()}};
+        });
+        srv_->register_resource("test://live", std::make_shared<text_resource>("test://live", "l", "text/plain"));
+        srv_->register_resource_template("live://{id}", "l", "text/plain", "",
+            [](const std::string& uri, const std::map<std::string, std::string>&, const std::string&) -> json {
+                return {{"uri", uri}, {"text", ""}};
+            });
+        text->set_text(std::to_string(i));
+        srv_->notify_resource_updated("test://live");
+        srv_->set_capabilities({{"tools", {{"listChanged", true}}}});
+        EXPECT_TRUE(srv_->unregister_tool("live"));
+        EXPECT_TRUE(srv_->unregister_prompt("live"));
+        EXPECT_TRUE(srv_->unregister_resource("test://live"));
+        EXPECT_TRUE(srv_->unregister_resource_template("live://{id}"));
+    }
+    done = true;
+    for (auto& client : clients) client.join();
+    std::remove(path.c_str());
+    EXPECT_EQ(0, bad.load());
+}
+
+TEST_F(LiveRegistrationTest, UnregisterRemovesAndReports) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    EXPECT_TRUE(srv_->unregister_tool("echo"));
+    EXPECT_FALSE(srv_->unregister_tool("echo"));
+    EXPECT_TRUE(srv_->unregister_prompt("greet"));
+    EXPECT_FALSE(srv_->unregister_prompt("greet"));
+    EXPECT_TRUE(srv_->unregister_resource("test://hello"));
+    EXPECT_FALSE(srv_->unregister_resource("test://hello"));
+    EXPECT_TRUE(srv_->unregister_resource_template("test://items/{id}"));
+    EXPECT_FALSE(srv_->unregister_resource_template("test://items/{id}"));
+
+    // The lists still answer once they are empty.
+    EXPECT_EQ(json::array(), call(sid, "tools/list")["result"]["tools"]);
+    EXPECT_EQ(json::array(), call(sid, "prompts/list")["result"]["prompts"]);
+    EXPECT_EQ(json::array(), call(sid, "resources/list")["result"]["resources"]);
+    EXPECT_EQ(json::array(), call(sid, "resources/templates/list")["result"]["resourceTemplates"]);
+    EXPECT_TRUE(call(sid, "tools/call", {{"name", "echo"}})["result"]["isError"].get<bool>());
+    EXPECT_EQ(-32602, call(sid, "resources/read", {{"uri", "test://items/1"}})["error"]["code"]);
+}
+
+// Clients learn what a server offers from its capabilities, so an advertised
+// feature must not answer "Method not found" before the first registration.
+TEST(LiveRegistration, AdvertisedFeaturesAnswerWhileEmpty) {
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = next_port();
+    server srv(conf);
+    srv.register_method("prompts/list", [](const json&, const std::string&) -> json {
+        return {{"prompts", "from the host"}};
+    });
+    srv.set_capabilities({{"tools", json::object()}, {"prompts", json::object()}, {"resources", false}});
+    ASSERT_TRUE(srv.start(false));
+    httplib::Client cli("127.0.0.1", conf.port);
+    auto [sid, _] = mcp_initialize(cli);
+    const auto list = [&, sid = sid](const char* method) {
+        return mcp_post(cli, "/mcp", {{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}}, sid)["_body"];
+    };
+    EXPECT_EQ(json::array(), list("tools/list")["result"]["tools"]);
+    EXPECT_EQ("from the host", list("prompts/list")["result"]["prompts"]);
+    EXPECT_EQ(-32601, list("resources/list")["error"]["code"]); // Not advertised.
+    srv.stop();
+}
+
+// A handler's captures are host objects. Destroying them under the server's
+// lock would deadlock as soon as one of them called the server.
+TEST_F(LiveRegistrationTest, ReplacedHandlersAreDestroyedOutsideTheLock) {
+    struct calls_server {
+        server& srv;
+        std::atomic<int>& destroyed;
+        ~calls_server() { srv.get_tools(); ++destroyed; }
+    };
+    std::atomic<int> destroyed{0};
+    const auto handler = [&] {
+        return [held = std::make_shared<calls_server>(calls_server{*srv_, destroyed})](
+                   const json&, const std::string&) -> json { return json::array(); };
+    };
+    destroyed = 0;
+    const auto t = tool_builder("held").with_description("Held").build();
+    prompt p;
+    p.name = "held";
+    srv_->register_tool(t, handler());
+    srv_->register_prompt(p, handler());
+    srv_->register_method("test/held", handler());
+    const int before = destroyed; // Temporaries of the aggregate above.
+    srv_->register_tool(t, handler());
+    srv_->unregister_tool("held");
+    srv_->register_prompt(p, handler());
+    srv_->unregister_prompt("held");
+    srv_->register_method("test/held", nullptr);
+    EXPECT_GE(destroyed - before, 5);
+}
+
+TEST_F(LiveRegistrationTest, ListChangedIsSentOnceAndOnlyIfAdvertised) {
+    // The fixture registered a tool before start(): nobody to tell then.
+    EXPECT_EQ(0u, count(queued(mcp_initialize(*cli_).first), "list_changed"));
+
+    auto [sid, _] = mcp_initialize(*cli_);
+    // Resources do not advertise listChanged in the fixture.
+    srv_->unregister_resource("test://hello");
+    for (int i = 0; i < 300; ++i) {
+        srv_->register_tool(tool_builder("t" + std::to_string(i)).with_description("T").build(), text_handler);
+    }
+    const auto received = queued(sid);
+    EXPECT_EQ(1u, count(received, TOOLS_CHANGED));
+    EXPECT_EQ(1u, count(received, "list_changed"));
+}
+
+TEST_F(LiveRegistrationTest, ListChangedSurvivesAFullQueue) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    for (size_t i = 0; i < event_dispatcher::MAX_QUEUED_EVENTS + 10; ++i) {
+        srv_->send_log(sid, "error", "test", i);
+    }
+    EXPECT_TRUE(srv_->unregister_tool("echo"));
+    EXPECT_NE(std::string::npos, read_stream(sid, TOOLS_CHANGED).find(TOOLS_CHANGED));
+}
+
+TEST_F(LiveRegistrationTest, SubscribersAreToldAboutUpdates) {
+    const json hello = {{"uri", "test://hello"}};
+    const std::string updated = "notifications/resources/updated";
+    auto [sid, _] = mcp_initialize(*cli_);
+    auto [other, __] = mcp_initialize(*cli_);
+
+    const auto subscribe = [&](const std::string& session) {
+        EXPECT_TRUE(call(session, "resources/subscribe", hello).contains("result"));
+    };
+
+    EXPECT_EQ(-32602, call(sid, "resources/subscribe", {{"uri", "test://nope"}})["error"]["code"]);
+    subscribe(sid);
+    srv_->notify_resource_updated("test://hello");
+    srv_->notify_resource_updated("test://hello");
+    srv_->notify_resource_updated("test://nope");
+    const auto received = queued(sid);
+    EXPECT_EQ(1u, count(received, updated));
+    EXPECT_NE(std::string::npos, received.find("\"uri\":\"test://hello\""));
+    EXPECT_EQ(0u, count(queued(other), updated));
+
+    const auto unsubscribed = mcp_initialize(*cli_).first;
+    subscribe(unsubscribed);
+    EXPECT_TRUE(call(unsubscribed, "resources/unsubscribe", hello).contains("result"));
+    srv_->notify_resource_updated("test://hello");
+    EXPECT_EQ(0u, count(queued(unsubscribed), updated));
+
+    const auto closed = mcp_initialize(*cli_).first;
+    subscribe(closed);
+    cli_->Delete("/mcp", {{"Mcp-Session-Id", closed}});
+    srv_->notify_resource_updated("test://hello"); // Must not touch the closed session.
+
+    // Removing the resource ends its subscriptions, also for a later namesake.
+    const auto removed = mcp_initialize(*cli_).first;
+    subscribe(removed);
+    EXPECT_TRUE(srv_->unregister_resource("test://hello"));
+    srv_->register_resource("test://hello", std::make_shared<text_resource>("test://hello", "h", "text/plain"));
+    srv_->notify_resource_updated("test://hello");
+    EXPECT_EQ(0u, count(queued(removed), updated));
+}
+
+TEST_F(LiveRegistrationTest, UnusableEntriesAreRefused) {
+    EXPECT_THROW(srv_->register_resource("test://null", nullptr), mcp_exception);
+    EXPECT_THROW(srv_->register_resource_template("null://{id}", "n", "text/plain", "", nullptr), mcp_exception);
+    srv_->register_tool(tool_builder("empty").build(), nullptr);
+    auto [sid, _] = mcp_initialize(*cli_);
+    EXPECT_EQ(1u, call(sid, "resources/list")["result"]["resources"].size());
+    EXPECT_EQ(-32602, call(sid, "resources/read", {{"uri", "null://1"}})["error"]["code"]);
+    call(sid, "tools/call", {{"name", "empty"}});
+    EXPECT_EQ(0u, srv_->get_sessions().at(0).tool_call_count);
+}
+
+TEST(EventDispatcher, SendOnceSkipsOnlyWhatIsStillQueued) {
+    event_dispatcher events;
+    std::string sent;
+    httplib::DataSink sink;
+    sink.write = [&sent](const char* data, size_t n) { sent.append(data, n); return true; };
+    const auto next = [&] {
+        sent.clear();
+        events.wait_event(&sink, std::chrono::milliseconds(0));
+        return sent;
+    };
+    EXPECT_TRUE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event("b"));
+    EXPECT_EQ("a", next());
+    EXPECT_TRUE(events.send_event_once("a")); // The first was delivered.
+    EXPECT_EQ("b", next());
+    EXPECT_EQ("a", next());
+
+    for (size_t i = 0; i < event_dispatcher::MAX_QUEUED_EVENTS; ++i) {
+        EXPECT_TRUE(events.send_event("x"));
+    }
+    EXPECT_FALSE(events.send_event_once("a"));
+    EXPECT_TRUE(events.send_event_once("a", true));
+    EXPECT_TRUE(events.send_event_once("a"));
+}
+
+TEST_F(LiveRegistrationTest, PagesStayInPlaceWhenEntriesChange) {
+    auto [sid, _] = mcp_initialize(*cli_);
+    srv_->unregister_tool("echo");
+    const auto name = [](int i) { return "t" + std::to_string(10000 + i); };
+    for (int i = 0; i < 1005; ++i) {
+        srv_->register_tool(tool_builder(name(i)).with_description("T").build(), text_handler);
+    }
+    const auto first = call(sid, "tools/list")["result"];
+    ASSERT_EQ(1000u, first["tools"].size());
+    ASSERT_TRUE(first.contains("nextCursor"));
+    // Neither removing a sent entry (even the one at the cursor) nor adding one
+    // before it may shift the second page.
+    EXPECT_TRUE(srv_->unregister_tool(name(0)));
+    EXPECT_TRUE(srv_->unregister_tool(name(999)));
+    srv_->register_tool(tool_builder("a").with_description("A").build(), text_handler);
+    const auto second = call(sid, "tools/list", {{"cursor", first["nextCursor"]}})["result"];
+    ASSERT_EQ(5u, second["tools"].size());
+    EXPECT_EQ(name(1000), second["tools"][0]["name"]);
+    EXPECT_FALSE(second.contains("nextCursor"));
+
+    for (const json& bad : {json("x"), json("1x"), json(""), json("99999999999999999999"), json(5)}) {
+        EXPECT_EQ(-32602, call(sid, "resources/templates/list", {{"cursor", bad}})["error"]["code"]) << bad;
+    }
+    EXPECT_EQ(-32602, call(sid, "tools/list", {{"cursor", 5}})["error"]["code"]);
+    EXPECT_TRUE(call(sid, "tools/list", {{"cursor", nullptr}}).contains("result"));
 }
