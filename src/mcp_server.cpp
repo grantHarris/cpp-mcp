@@ -893,10 +893,10 @@ void server::set_instructions(const std::string& instructions) {
 }
 
 void server::register_method(const std::string& method, method_handler handler) {
-    register_method(method, adapt_legacy(std::move(handler)));
+    add_method(method, adapt_legacy(std::move(handler)));
 }
 
-void server::register_method(const std::string& method, context_method_handler handler) {
+void server::add_method(const std::string& method, context_method_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     method_handlers_[method] = std::move(handler);
 }
@@ -1122,10 +1122,10 @@ void server::register_resource_template(
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
-    register_tool(tool, adapt_legacy(std::move(handler)));
+    add_tool(tool, adapt_legacy(std::move(handler)));
 }
 
-void server::register_tool(const tool& tool, context_tool_handler handler) {
+void server::add_tool(const tool& tool, context_tool_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     tools_[tool.name] = std::make_pair(tool, std::move(handler));
     
@@ -1239,10 +1239,10 @@ void server::register_tool(const tool& tool, context_tool_handler handler) {
 }
 
 void server::register_prompt(const prompt& prompt, prompt_handler handler) {
-    register_prompt(prompt, adapt_legacy(std::move(handler)));
+    add_prompt(prompt, adapt_legacy(std::move(handler)));
 }
 
-void server::register_prompt(const prompt& prompt, context_prompt_handler handler) {
+void server::add_prompt(const prompt& prompt, context_prompt_handler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     prompts_[prompt.name] = std::make_pair(prompt, std::move(handler));
 
@@ -2347,6 +2347,17 @@ json server::handle_initialize(const request& req,
         client_version = client.value("version", client_version);
     }
 
+    // Handlers read this as an object. Null counts as absent: a default
+    // constructed json is null, and our own sse_client sends it that way.
+    json client_capabilities = json::object();
+    if (params.contains("capabilities") && !params["capabilities"].is_null()) {
+        if (!params["capabilities"].is_object()) {
+            return response::create_error(req.id, error_code::invalid_params,
+                                          "Invalid capabilities").to_json();
+        }
+        client_capabilities = params["capabilities"];
+    }
+
     // Log connection
     LOG_INFO("Client connected: ", client_name, " ", client_version);
     
@@ -2373,7 +2384,7 @@ json server::handle_initialize(const request& req,
         info.client_version = client_version;
         info.remote_addr = remote_addr;
         info.protocol_version = negotiated_version;
-        info.client_capabilities = params.value("capabilities", json::object());
+        info.client_capabilities = std::move(client_capabilities);
         info.connected_at_unix = unix_now();
         info.last_seen_unix = info.connected_at_unix;
     }
@@ -2561,6 +2572,11 @@ bool server::is_cancelled(const json& request_id, const std::string& session_id)
 
 void server::send_log(const request_context& ctx, const std::string& level,
                       const std::string& logger, const json& data) {
+    if (!ctx.log_level) {
+        return; // This client asked for no log messages.
+    }
+    // Filter by the session's current level, not the one in ctx, so that a
+    // logging/setLevel sent during a long request still applies.
     send_log(ctx.session_id, level, logger, data);
 }
 
@@ -2600,9 +2616,10 @@ request_context server::make_request_context(const request& req,
         ctx.client_version = client->second.client_version;
         ctx.client_capabilities = client->second.client_capabilities;
     }
-    auto level = session_log_levels_.find(session_id);
-    if (level != session_log_levels_.end()) {
-        ctx.log_level = level->second;
+    if (!session_id.empty()) {
+        // Same default as send_log() for a session that never set a level.
+        auto level = session_log_levels_.find(session_id);
+        ctx.log_level = level != session_log_levels_.end() ? level->second : "warning";
     }
     return ctx;
 }

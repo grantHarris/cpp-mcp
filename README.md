@@ -198,7 +198,7 @@ srv.register_tool(echo, [](const mcp::json& args, const std::string& session_id)
 
 Handlers can take a `mcp::request_context` instead of a bare session id. It
 carries what the server knows about the request — protocol version, client
-name/version/capabilities, effective log level, remote address, JSON-RPC id and
+name/version/capabilities, log level on arrival, remote address, JSON-RPC id and
 `params._meta` — and has matching `send_log` / `send_progress` / `is_cancelled`
 overloads:
 
@@ -208,6 +208,9 @@ srv.register_tool(echo, [&srv](const mcp::json& args, const mcp::request_context
     return mcp::json::array({{{"type", "text"}, {"text", args["text"]}}});
 });
 ```
+
+Name the parameter type: a generic lambda (`const auto& ctx`) is taken as the
+session-id form.
 
 Prefer this form for new code. MCP 2026-07-28 drops protocol-level sessions and
 moves the same facts into per-request `_meta`; handlers written against

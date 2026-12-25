@@ -2187,7 +2187,7 @@ TEST_F(ServerTest, ContextReflectsPerSessionLogLevel) {
     std::string seen_level;
     auto probe = tool_builder("probe").with_description("Probe").build();
     srv_->register_tool(probe, [&seen_level](const json&, const request_context& ctx) -> json {
-        seen_level = ctx.log_level;
+        seen_level = ctx.log_level.value_or("");
         return json::array();
     });
 
@@ -2252,29 +2252,153 @@ TEST_F(ServerTest, IsSessionAliveTracksLifecycle) {
     EXPECT_FALSE(srv_->is_session_alive(sid));
 }
 
-TEST_F(ServerTest, ContextSendHelpersRouteToSession) {
-    // send_log / send_progress / is_cancelled on a context must behave exactly
-    // like the session-id forms. Cancellation is the observable one without a
-    // live stream: mark the request cancelled, then ask via the context.
-    request_context seen;
-    auto probe = tool_builder("probe").with_description("Probe").build();
-    srv_->register_tool(probe, [&seen, this](const json&, const request_context& ctx) -> json {
-        seen = ctx;
-        // Must not throw for a session with no open stream
+TEST_F(ServerTest, ContextIsCancelledFollowsRunningRequest) {
+    // Only a running request can be cancelled, so ask from inside the handler.
+    std::promise<void> entered;
+    std::atomic<bool> before{true}, after{false}, same{false};
+    srv_->register_method("test/hold", [&](const json&, const request_context& ctx) -> json {
+        before = srv_->is_cancelled(ctx);
+        // Must not throw for a session with no open stream.
         srv_->send_log(ctx, "error", "test", {{"k", 1}});
         srv_->send_progress(ctx, "tok", 0.5, 1.0);
-        return json::array();
+        entered.set_value();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!srv_->is_cancelled(ctx) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        after = srv_->is_cancelled(ctx);
+        same = srv_->is_cancelled(ctx) == srv_->is_cancelled(ctx.request_id, ctx.session_id);
+        return json::object();
     });
 
     auto [sid, _] = mcp_initialize(*cli_);
-    json req = {{"jsonrpc", "2.0"}, {"id", 9}, {"method", "tools/call"},
-                {"params", {{"name", "probe"}}}};
-    mcp_post(*cli_, "/mcp", req, sid);
-    EXPECT_FALSE(srv_->is_cancelled(seen));
-
+    ASSERT_FALSE(sid.empty());
+    // The future joins on every exit path; the handler's wait is bounded.
+    auto call = std::async(std::launch::async, [this, sid = sid] {
+        httplib::Client other("127.0.0.1", port_);
+        json req = {{"jsonrpc", "2.0"}, {"id", 9}, {"method", "test/hold"}};
+        return mcp_post(other, "/mcp", req, sid);
+    });
+    ASSERT_EQ(std::future_status::ready,
+              entered.get_future().wait_for(std::chrono::seconds(5)));
     json cancel = {{"jsonrpc", "2.0"}, {"method", "notifications/cancelled"},
                    {"params", {{"requestId", 9}}}};
     mcp_post(*cli_, "/mcp", cancel, sid);
-    EXPECT_TRUE(srv_->is_cancelled(seen));
-    EXPECT_EQ(srv_->is_cancelled(seen), srv_->is_cancelled(json(9), sid));
+    EXPECT_EQ(200, call.get()["_status"]);
+    EXPECT_TRUE(srv_->is_running()); // A stopped server cancels everything.
+    EXPECT_FALSE(before.load());
+    EXPECT_TRUE(after.load());
+    EXPECT_TRUE(same.load());
+}
+
+TEST_F(ServerTest, ContextWithoutLogLevelSendsNoLogs) {
+    request_context seen;
+    srv_->register_method("test/ctx", [&seen](const json&, const request_context& ctx) -> json {
+        seen = ctx;
+        return json::object();
+    });
+    auto [sid, _] = mcp_initialize(*cli_);
+    json req = {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "test/ctx"}};
+    mcp_post(*cli_, "/mcp", req, sid);
+    ASSERT_TRUE(seen.log_level.has_value());
+    auto silent = seen;
+    silent.log_level.reset();
+
+    // Queue both before the stream opens: the dispatcher keeps them, in order.
+    // The sentinel shows that a message on this session does arrive.
+    srv_->send_log(silent, "error", "test", "must-not-arrive");
+    srv_->send_log(seen, "error", "test", "sentinel");
+    std::string received;
+    httplib::Client stream("127.0.0.1", port_);
+    stream.set_read_timeout(5);
+    stream.Get("/mcp", {{"Mcp-Session-Id", sid}, {"Accept", "text/event-stream"}},
+               [&received](const char* data, size_t n) {
+                   received.append(data, n);
+                   return received.find("sentinel") == std::string::npos;
+               });
+    EXPECT_NE(std::string::npos, received.find("sentinel"));
+    EXPECT_EQ(std::string::npos, received.find("must-not-arrive"));
+}
+
+TEST_F(ServerTest, InitializeValidatesClientCapabilities) {
+    json caps_seen;
+    srv_->register_method("test/caps", [&caps_seen](const json&, const request_context& ctx) -> json {
+        caps_seen = ctx.client_capabilities;
+        return json::object();
+    });
+    const auto initialize = [this](const json& extra) {
+        json params = {{"protocolVersion", MCP_VERSION},
+                       {"clientInfo", {{"name", "TestClient"}, {"version", "1.0.0"}}}};
+        params.update(extra);
+        json req = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", params}};
+        return cli_->Post("/mcp", req.dump(), "application/json");
+    };
+
+    for (const json& bad : {json("x"), json::array(), json(1), json(true)}) {
+        auto res = initialize({{"capabilities", bad}});
+        ASSERT_TRUE(res);
+        EXPECT_EQ(-32602, json::parse(res->body)["error"]["code"]) << bad;
+        EXPECT_FALSE(res->has_header("Mcp-Session-Id")) << bad;
+    }
+    EXPECT_TRUE(srv_->get_sessions().empty());
+
+    const json sampling = {{"sampling", json::object()}};
+    const std::vector<std::pair<json, json>> good = {
+        {json::object(), json::object()},                  // absent
+        {{{"capabilities", nullptr}}, json::object()},     // our sse_client's default
+        {{{"capabilities", sampling}}, sampling}};
+    for (const auto& [extra, expected] : good) {
+        auto res = initialize(extra);
+        ASSERT_TRUE(res);
+        const auto sid = res->get_header_value("Mcp-Session-Id");
+        ASSERT_FALSE(sid.empty()) << res->body;
+        mcp_post(*cli_, "/mcp", {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}, sid);
+        caps_seen = nullptr;
+        mcp_post(*cli_, "/mcp", {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "test/caps"}}, sid);
+        EXPECT_EQ(expected, caps_seen);
+    }
+}
+
+namespace {
+struct session_dropping_handler {
+    json call(const json&) { return {{"form", "bound"}}; }
+};
+json context_function(const json&, const request_context& ctx) { return {{"form", ctx.client_name}}; }
+} // namespace
+
+// Callables that fit both handler forms compiled before the context overloads
+// existed. They must still compile, and still get the session id.
+TEST_F(ServerTest, AmbiguousCallablesKeepTheLegacyForm) {
+    using namespace std::placeholders;
+    session_dropping_handler target;
+    // No trailing return type: the body must not be instantiated with a context.
+    auto generic = [](const auto&, const auto& sid) { return json{{"form", sid + "!"}}; };
+    auto dropping = std::bind(&session_dropping_handler::call, &target, _1);
+    srv_->register_method("test/generic", generic);
+    srv_->register_method("test/bound", dropping);
+    srv_->register_method("test/context", context_function);
+    srv_->register_method("test/null", nullptr);
+    srv_->register_method("test/empty", method_handler{});
+    srv_->register_method("test/empty-context", context_method_handler{});
+    auto t = tool_builder("t").with_description("T").build();
+    srv_->register_tool(t, nullptr);
+    srv_->register_tool(t, dropping);
+    srv_->register_tool(t, generic);
+    prompt p;
+    p.name = "p";
+    srv_->register_prompt(p, nullptr);
+    srv_->register_prompt(p, dropping);
+    srv_->register_prompt(p, generic);
+
+    auto [sid, _] = mcp_initialize(*cli_);
+    const auto call = [&, sid = sid](const char* method) {
+        json req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", method}, {"params", json::object()}};
+        return mcp_post(*cli_, "/mcp", req, sid)["_body"];
+    };
+    EXPECT_EQ(sid + "!", call("test/generic")["result"]["form"]);
+    EXPECT_EQ("bound", call("test/bound")["result"]["form"]);
+    EXPECT_EQ("TestClient", call("test/context")["result"]["form"]);
+    for (const char* method : {"test/null", "test/empty", "test/empty-context"}) {
+        EXPECT_EQ(-32601, call(method)["error"]["code"]) << method;
+    }
 }

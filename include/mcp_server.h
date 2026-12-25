@@ -61,7 +61,9 @@ struct request_context {
     std::string client_name;
     std::string client_version;
     json client_capabilities = json::object();
-    std::string log_level = "warning";
+    // The level in effect when the request arrived. Empty means the client asked
+    // for no log messages, and send_log(ctx, ...) then sends nothing.
+    std::optional<std::string> log_level;
     std::string remote_addr;
     json request_id;
     json meta = json::object();
@@ -78,6 +80,17 @@ using context_prompt_handler = context_method_handler;
 // adapted onto the context form at registration.
 using method_handler = std::function<json(const json&, const std::string&)>;
 using tool_handler = method_handler;
+
+// Selects the request_context overloads of register_*. A callable that fits
+// both forms (a generic lambda, a std::bind that drops the argument, nullptr)
+// keeps its legacy meaning, so spell out const request_context& to get a
+// context. The legacy test comes first and short-circuits: a generic lambda's
+// body is never instantiated with a type it was not written for.
+template <typename F>
+using enable_if_context_handler = std::enable_if_t<
+    std::conjunction_v<std::negation<std::is_convertible<F, method_handler>>,
+                       std::is_convertible<F, context_method_handler>>,
+    int>;
 using notification_handler = std::function<void(const json&, const std::string&)>;
 using auth_handler = std::function<bool(const std::string&, const std::string&)>;
 
@@ -578,7 +591,10 @@ public:
      * @param handler The function to call when the method is invoked
      */
     void register_method(const std::string& method, method_handler handler);
-    void register_method(const std::string& method, context_method_handler handler);
+    template <typename F, enable_if_context_handler<F> = 0>
+    void register_method(const std::string& method, F&& handler) {
+        add_method(method, context_method_handler(std::forward<F>(handler)));
+    }
     
     /**
      * @brief Register a notification handler
@@ -620,7 +636,10 @@ public:
      * @param handler The function to call when the tool is invoked
      */
     void register_tool(const tool& tool, tool_handler handler);
-    void register_tool(const tool& tool, context_tool_handler handler);
+    template <typename F, enable_if_context_handler<F> = 0>
+    void register_tool(const tool& tool, F&& handler) {
+        add_tool(tool, context_method_handler(std::forward<F>(handler)));
+    }
 
     /**
      * @brief Register a prompt
@@ -629,7 +648,10 @@ public:
      *                Must return JSON with a "messages" array of {role, content} objects
      */
     void register_prompt(const prompt& prompt, prompt_handler handler);
-    void register_prompt(const prompt& prompt, context_prompt_handler handler);
+    template <typename F, enable_if_context_handler<F> = 0>
+    void register_prompt(const prompt& prompt, F&& handler) {
+        add_prompt(prompt, context_method_handler(std::forward<F>(handler)));
+    }
 
     /**
      * @brief Register a session cleanup handler
@@ -970,8 +992,17 @@ private:
                                          const std::string& session_id,
                                          const std::string& remote_addr) const;
 
-    // Adapt a legacy (params, session_id) handler onto the context form.
+    // What every register_method/tool/prompt overload ends up calling.
+    void add_method(const std::string& method, context_method_handler handler);
+    void add_tool(const tool& tool, context_tool_handler handler);
+    void add_prompt(const prompt& prompt, context_prompt_handler handler);
+
+    // Adapt a legacy (params, session_id) handler onto the context form. An
+    // empty handler stays empty, so it is still seen as "no such method".
     static context_method_handler adapt_legacy(method_handler handler) {
+        if (!handler) {
+            return {};
+        }
         return [handler = std::move(handler)](const json& params,
                                               const request_context& ctx) -> json {
             return handler(params, ctx.session_id);
