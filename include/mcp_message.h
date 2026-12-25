@@ -9,6 +9,7 @@
 #ifndef MCP_MESSAGE_H
 #define MCP_MESSAGE_H
 
+#include <atomic>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -133,7 +134,8 @@ struct request {
         request req;
         req.jsonrpc = "2.0";
         req.id = nullptr;
-        req.method = "notifications/" + method;
+        const std::string prefix = "notifications/";
+        req.method = method.compare(0, prefix.size(), prefix) == 0 ? method : prefix + method;
         req.params = params;
         return req;
     }
@@ -173,7 +175,7 @@ struct request {
 private:
     // Generate a unique ID
     static json generate_id() {
-        static int next_id = 1;
+        static std::atomic<int> next_id{1};
         return next_id++;
     }
 };

@@ -362,6 +362,8 @@ mcp::json resources = client.list_resources();
 mcp::json result = client.call_tool("read_file", {{"path", "README.md"}});
 ```
 
+The command runs without a shell (on Windows, through `cmd.exe`), so quote words that contain spaces. If the server exits, waiting calls fail at once, `is_running()` turns false, and `initialize()` starts it again.
+
 ## TLS / HTTPS
 
 ### Creating test certificates
