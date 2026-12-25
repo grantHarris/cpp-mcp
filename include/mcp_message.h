@@ -46,6 +46,15 @@ inline bool is_supported_version(const std::string& version) {
     return std::find(v.begin(), v.end(), version) != v.end();
 }
 
+// Whether a client can go on after this answer to its initialize request. It
+// takes 2024-11-05 too, which differs in nothing the clients use, and a server
+// that leaves the version out.
+inline bool is_usable_server_version(const json& initialize_result) {
+    const auto version = initialize_result.find("protocolVersion");
+    return version == initialize_result.end() || !version->is_string() ||
+           *version == "2024-11-05" || is_supported_version(version->get<std::string>());
+}
+
 // True when JSON text nests objects and arrays deeper than `limit` levels.
 // It scans the bytes once and parses nothing, so a server can refuse such text
 // before json::parse: nlohmann's copy and dump recurse once per level, and a
