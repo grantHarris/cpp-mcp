@@ -677,7 +677,7 @@ public:
     void register_tool(const tool& tool, tool_handler handler);
     template <typename F, enable_if_context_handler<F> = 0>
     void register_tool(const tool& tool, F&& handler) {
-        add_tool(tool, adapt_content(context_tool_handler(std::forward<F>(handler))));
+        add_content_tool(tool, context_tool_handler(std::forward<F>(handler)));
     }
     template <typename F, enable_if_result_handler<F> = 0>
     void register_tool(const tool& tool, F&& handler) {
@@ -1082,6 +1082,7 @@ private:
     // What every register_method/tool/prompt overload ends up calling.
     void add_method(const std::string& method, context_method_handler handler);
     void add_tool(const tool& tool, result_tool_handler handler);
+    void add_content_tool(const tool& tool, context_tool_handler handler);
     void add_prompt(const prompt& prompt, context_prompt_handler handler);
 
     // Adapt a legacy (params, session_id) handler onto the context form. An

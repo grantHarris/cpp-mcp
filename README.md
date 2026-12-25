@@ -221,7 +221,7 @@ srv.register_tool(weather, [](const mcp::json& args, const mcp::request_context&
 });
 ```
 
-The output schema is optional. With one, a result that doesn't match is replaced by an error. It supports the same keywords as argument validation, and `register_tool` throws if it uses others or if its root type isn't `object`.
+The output schema is optional. With one, a result that doesn't match is replaced by an error. It supports the same keywords as argument validation, and `register_tool` throws if it uses others, if it is malformed, if its root type isn't `object`, or if the handler returns only content.
 
 #### Request context
 

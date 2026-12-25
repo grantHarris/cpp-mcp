@@ -477,6 +477,53 @@ int64_t unix_now() {
 
 // Finds what makes a schema unusable whatever the value: subschemas that are not
 // schemas, and keywords that validate_schema_type() refuses.
+bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error);
+
+// Finds a keyword whose own value is malformed, or returns null.
+const char* malformed_keyword(const mcp::json& schema) {
+    const auto usable = [&schema](const char* keyword, auto check) {
+        const auto it = schema.find(keyword);
+        return it == schema.end() || check(*it);
+    };
+    const auto is_type = [](const mcp::json& type) {
+        static const std::array<const char*, 7> types = {
+            "object", "array", "string", "number", "integer", "boolean", "null"};
+        return type.is_string() &&
+               std::find(types.begin(), types.end(), type.get<std::string>()) != types.end();
+    };
+    const auto is_filled_array = [](const mcp::json& v) { return v.is_array() && !v.empty(); };
+
+    if (!usable("type", [&](const mcp::json& v) {
+            return v.is_array() ? !v.empty() && std::all_of(v.begin(), v.end(), is_type) : is_type(v);
+        })) return "type";
+    if (!usable("required", [](const mcp::json& v) {
+            return v.is_array() && std::all_of(v.begin(), v.end(),
+                                               [](const mcp::json& key) { return key.is_string(); });
+        })) return "required";
+    if (!usable("properties", [](const mcp::json& v) { return v.is_object(); })) return "properties";
+    if (!usable("uniqueItems", [](const mcp::json& v) { return v.is_boolean(); })) return "uniqueItems";
+    for (const char* keyword : {"enum", "allOf", "anyOf", "oneOf"}) {
+        if (!usable(keyword, is_filled_array)) return keyword;
+    }
+    for (const char* keyword : {"minProperties", "maxProperties", "minItems", "maxItems",
+                                "minLength", "maxLength"}) {
+        if (!usable(keyword, [](const mcp::json& v) {
+                const double bound = v.is_number() ? v.get<double>() : -1;
+                return bound >= 0 && std::trunc(bound) == bound;
+            })) return keyword;
+    }
+    if (!usable("pattern", [](const mcp::json& v) {
+            if (!v.is_string()) return false;
+            try {
+                std::regex compiled(v.get<std::string>());
+                return true;
+            } catch (const std::regex_error&) {
+                return false;
+            }
+        })) return "pattern";
+    return nullptr;
+}
+
 bool schema_is_supported(const mcp::json& schema, const std::string& path, std::string& error) {
     if (schema.is_boolean()) {
         return true;
@@ -491,6 +538,10 @@ bool schema_is_supported(const mcp::json& schema, const std::string& path, std::
             return false;
         }
     }
+    if (const char* keyword = malformed_keyword(schema)) {
+        error = path + " has invalid " + keyword + " schema";
+        return false;
+    }
     for (const char* keyword : {"items", "additionalProperties", "not"}) {
         if (schema.contains(keyword) &&
             !schema_is_supported(schema[keyword], path + "." + keyword, error)) {
@@ -500,10 +551,6 @@ bool schema_is_supported(const mcp::json& schema, const std::string& path, std::
     for (const char* keyword : {"properties", "allOf", "anyOf", "oneOf"}) {
         if (!schema.contains(keyword)) {
             continue;
-        }
-        if (!schema[keyword].is_structured()) {
-            error = path + "." + keyword + " does not hold schemas";
-            return false;
         }
         for (const auto& [key, subschema] : schema[keyword].items()) {
             if (!schema_is_supported(subschema, path + "." + keyword + "." + key, error)) {
@@ -516,6 +563,9 @@ bool schema_is_supported(const mcp::json& schema, const std::string& path, std::
 
 // Why a handler's result may not be sent, or an empty string.
 std::string tool_result_problem(const mcp::tool& tool, const mcp::tool_result& result) {
+    if (!result.content.is_array()) {
+        return "content must be an array";
+    }
     if (!result.meta.is_null() && !result.meta.is_object()) {
         return "meta must be an object";
     }
@@ -1265,6 +1315,9 @@ void server::install_tool_methods() {
             return tool_error(expose_error_details_ ? e.what() : "Tool execution failed");
         }
 
+        if (returned.content.is_null()) {
+            returned.content = json::array();
+        }
         const auto problem = tool_result_problem(entry->definition, returned);
         if (!problem.empty()) {
             LOG_ERROR("Invalid result from tool ", tool_name, ": ", problem);
@@ -1407,7 +1460,15 @@ bool server::unregister_resource_template(const std::string& uri_template) {
 }
 
 void server::register_tool(const tool& tool, tool_handler handler) {
-    add_tool(tool, adapt_content(adapt_legacy(std::move(handler))));
+    add_content_tool(tool, adapt_legacy(std::move(handler)));
+}
+
+void server::add_content_tool(const tool& tool, context_tool_handler handler) {
+    if (handler && !tool.output_schema.is_null()) {
+        throw mcp_exception(error_code::invalid_params,
+                            "Tool " + tool.name + " has an output schema, so its handler must return tool_result");
+    }
+    add_tool(tool, adapt_content(std::move(handler)));
 }
 
 void server::add_tool(const tool& tool, result_tool_handler handler) {

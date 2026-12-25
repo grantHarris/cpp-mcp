@@ -2847,8 +2847,12 @@ TEST_F(ToolResultTest, OutputSchemaIsEnforced) {
     tool_result list, bad_meta;
     list.structured_content = json::array({1});
     bad_meta.meta = "x";
+    tool_result bad_content, no_content;
+    bad_content.content = "oops";
+    no_content.content = nullptr;
+    EXPECT_EQ(json::array(), answer(no_content)["content"]);
     for (const auto& got : {answer(wrong, schema_), answer(tool_result{}, schema_), // Missing.
-                            answer(list), answer(bad_meta)}) {
+                            answer(list), answer(bad_meta), answer(bad_content)}) {
         EXPECT_TRUE(got["isError"].get<bool>());
         EXPECT_FALSE(got.contains("structuredContent"));
         const auto message = got["content"][0]["text"].get<std::string>();
@@ -2867,10 +2871,28 @@ TEST_F(ToolResultTest, UncheckableOutputSchemaIsRefusedAtRegistration) {
              json({{"type", "object"}, {"additionalProperties", nested}}),
              json({{"type", "object"}, {"anyOf", json::array({nested})}}),
              json({{"type", "object"}, {"allOf", 1}}),
+             json({{"type", "object"}, {"allOf", {{"a", {{"type", "object"}}}}}}),
+             json({{"type", "object"}, {"anyOf", json::array()}}),
+             json({{"type", "object"}, {"oneOf", json::array()}}),
+             json({{"type", "object"}, {"properties", json::array({{{"type", "string"}}})}}),
+             json({{"type", "object"}, {"required", "a"}}),
+             json({{"type", "object"}, {"required", json::array({1})}}),
+             json({{"type", "object"}, {"minProperties", -1}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"type", "text"}}}}}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"enum", json::array()}}}}}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"uniqueItems", 1}}}}}}),
+             json({{"type", "object"}, {"properties", {{"a", {{"pattern", "("}}}}}}),
              json({{"type", "object"}, {"properties", {{"a", 1}}}})}) {
         const auto t = tool_builder("bad").with_output_schema(bad).build();
         EXPECT_THROW(srv_->register_tool(t, result_function), mcp_exception) << bad;
     }
+    // A handler that returns only content could never satisfy a schema.
+    const auto content_only = tool_builder("bad").with_output_schema(schema_).build();
+    EXPECT_THROW(srv_->register_tool(content_only, [](const json&, const std::string&) { return json::array(); }),
+                 mcp_exception);
+    EXPECT_THROW(srv_->register_tool(content_only,
+                                     [](const json&, const request_context&) -> json { return json::array(); }),
+                 mcp_exception);
     for (const auto& t : srv_->get_tools()) EXPECT_NE("bad", t.name);
 }
 

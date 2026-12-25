@@ -62,6 +62,9 @@ struct tool {
  *
  * Return this from a tool handler that needs more than content. Null means
  * absent for structured_content and meta; otherwise both must be objects.
+ *
+ * Do not make this convertible to json: register_tool() tells the handlers that
+ * return it from those that return only content by that difference.
  */
 struct tool_result {
     json content = json::array();
