@@ -99,6 +99,16 @@ using enable_if_context_handler = std::enable_if_t<
     std::conjunction_v<std::negation<std::is_convertible<F, method_handler>>,
                        std::is_convertible<F, context_method_handler>>,
     int>;
+
+// A tool handler that returns a whole tool_result instead of just its content.
+using result_tool_handler = std::function<tool_result(const json&, const request_context&)>;
+
+template <typename F>
+using enable_if_result_handler = std::enable_if_t<
+    std::conjunction_v<std::negation<std::is_convertible<F, tool_handler>>,
+                       std::negation<std::is_convertible<F, context_tool_handler>>,
+                       std::is_convertible<F, result_tool_handler>>,
+    int>;
 using notification_handler = std::function<void(const json&, const std::string&)>;
 using auth_handler = std::function<bool(const std::string&, const std::string&)>;
 
@@ -657,12 +667,21 @@ public:
     /**
      * @brief Register a tool
      * @param tool The tool to register
-     * @param handler The function to call when the tool is invoked
+     * @param handler The function to call when the tool is invoked. Returns the
+     *                result's content or, if it takes a const request_context&,
+     *                a tool_result.
+     * @throws mcp_exception if the tool's output schema is not one the server can
+     *         check: its root type must be "object", without unsupported keywords.
+     *         Finding out on the first call would be after the tool did its work.
      */
     void register_tool(const tool& tool, tool_handler handler);
     template <typename F, enable_if_context_handler<F> = 0>
     void register_tool(const tool& tool, F&& handler) {
-        add_tool(tool, context_method_handler(std::forward<F>(handler)));
+        add_content_tool(tool, context_tool_handler(std::forward<F>(handler)));
+    }
+    template <typename F, enable_if_result_handler<F> = 0>
+    void register_tool(const tool& tool, F&& handler) {
+        add_tool(tool, result_tool_handler(std::forward<F>(handler)));
     }
 
     /**
@@ -917,7 +936,7 @@ private:
 
     struct tool_entry {
         tool definition;
-        context_tool_handler handler;
+        result_tool_handler handler;
     };
     std::map<std::string, std::shared_ptr<const tool_entry>> tools_;
 
@@ -1062,7 +1081,8 @@ private:
 
     // What every register_method/tool/prompt overload ends up calling.
     void add_method(const std::string& method, context_method_handler handler);
-    void add_tool(const tool& tool, context_tool_handler handler);
+    void add_tool(const tool& tool, result_tool_handler handler);
+    void add_content_tool(const tool& tool, context_tool_handler handler);
     void add_prompt(const prompt& prompt, context_prompt_handler handler);
 
     // Adapt a legacy (params, session_id) handler onto the context form. An
@@ -1077,6 +1097,18 @@ private:
         };
     }
     
+    // Adapt a handler that returns only content. Empty stays empty here too.
+    static result_tool_handler adapt_content(context_tool_handler handler) {
+        if (!handler) {
+            return {};
+        }
+        return [handler = std::move(handler)](const json& args, const request_context& ctx) {
+            tool_result result;
+            result.content = handler(args, ctx);
+            return result;
+        };
+    }
+
     // Auxiliary function to create an async handler from a regular handler
     template<typename F>
     std::function<std::future<json>(const json&, const std::string&)> make_async_handler(F&& handler) {

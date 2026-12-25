@@ -194,6 +194,35 @@ srv.register_tool(echo, [](const mcp::json& args, const std::string& session_id)
 });
 ```
 
+#### Structured results
+
+A handler that takes a `mcp::request_context` can return a `mcp::tool_result` instead of just content. That adds structured content, `_meta`, and errors without an exception:
+
+```cpp
+auto weather = mcp::tool_builder("weather")
+    .with_description("Current weather")
+    .with_string_param("city", "City name")
+    .with_output_schema({
+        {"type", "object"},
+        {"properties", {{"celsius", {{"type", "number"}}}}},
+        {"required", {"celsius"}}
+    })
+    .build();
+
+srv.register_tool(weather, [](const mcp::json& args, const mcp::request_context&) {
+    mcp::tool_result result;
+    if (args["city"] == "Atlantis") {
+        result.is_error = true;
+        result.content = mcp::json::array({{{"type", "text"}, {"text", "Unknown city"}}});
+        return result;
+    }
+    result.structured_content = {{"celsius", 21.5}};
+    return result;  // content is empty, so clients also get this as text
+});
+```
+
+The output schema is optional. With one, a result that doesn't match is replaced by an error. It supports the same keywords as argument validation, and `register_tool` throws if it uses others, if it is malformed, if its root type isn't `object`, or if the handler returns only content.
+
 #### Request context
 
 Handlers can take a `mcp::request_context` instead of a bare session id. It

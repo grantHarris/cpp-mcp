@@ -25,6 +25,7 @@ struct tool {
     std::string description;
     json parameters_schema;
     json annotations;  // Optional tool annotations (2025-03-26 spec)
+    json output_schema; // Optional schema of tool_result::structured_content; null means none
 
     // Convert to JSON for API documentation
     json to_json() const {
@@ -36,8 +37,43 @@ struct tool {
         if (!annotations.is_null() && !annotations.empty()) {
             j["annotations"] = annotations;
         }
+        if (!output_schema.is_null()) {
+            j["outputSchema"] = output_schema;
+        }
         return j;
     }
+
+    // Read a tool from a tools/list result. Only the name is required.
+    static tool from_json(const json& j) {
+        tool t;
+        t.name = j.at("name").get<std::string>();
+        if (j.contains("description") && j["description"].is_string()) {
+            t.description = j["description"].get<std::string>();
+        }
+        if (j.contains("inputSchema")) t.parameters_schema = j["inputSchema"];
+        if (j.contains("annotations")) t.annotations = j["annotations"];
+        if (j.contains("outputSchema")) t.output_schema = j["outputSchema"];
+        return t;
+    }
+};
+
+/**
+ * @brief Everything a tool call can answer with.
+ *
+ * Return this from a tool handler that needs more than content. Null means
+ * absent for structured_content and meta; otherwise both must be objects.
+ *
+ * Do not make this convertible to json: register_tool() tells the handlers that
+ * return it from those that return only content by that difference.
+ */
+struct tool_result {
+    json content = json::array();
+    // For programs. If content is empty, it also gets this as text, for clients
+    // that do not read structured results.
+    json structured_content;
+    json meta;
+    // The call failed in a way the model should see and may correct.
+    bool is_error = false;
 };
 
 /**
@@ -129,6 +165,16 @@ public:
     tool_builder& with_annotations(const json& annotations);
 
     /**
+     * @brief Set the schema of the tool's structured content (2025-06-18 spec)
+     * @param schema A JSON Schema whose root type is "object"
+     * @return Reference to this builder
+     *
+     * The handler must then return a tool_result whose structured_content
+     * matches, except for errors.
+     */
+    tool_builder& with_output_schema(const json& schema);
+
+    /**
      * @brief Build the tool
      * @return The constructed tool
      */
@@ -139,6 +185,7 @@ private:
     std::string description_;
     json parameters_;
     json annotations_;
+    json output_schema_;
     std::vector<std::string> required_params_;
     
     // Helper to add a parameter of any type
